@@ -81,45 +81,32 @@ local struct RangeDecoder {
 }
 
 fn rd_init(rd: local mut &RangeDecoder) !Error {
-    if rd.*.end - rd.*.pos < 5 : throw .truncated
-    if rd.*.data[rd.*.pos] != 0 : throw .invalid_input
-    rd.*.pos += 1
-    let c: u32 = 0
-    each 0 .. 4 as _ {
-        c = (c << 8) | rd.*.data[rd.*.pos].to(u32)
-        rd.*.pos += 1
-    }
+    let d = rd.*.data
+    let p = rd.*.pos
+    let e = rd.*.end
+    if e > d.length || p > e || e - p < 5 : throw .truncated
+    if d[p] != 0 : throw .invalid_input
+    let c: u32 = (d[p + 1].to(u32) << 24)
+        | (d[p + 2].to(u32) << 16)
+        | (d[p + 3].to(u32) << 8)
+        | d[p + 4].to(u32)
+    rd.*.pos = p + 5
     rd.*.range = 0xffffffff
     rd.*.code = c
 }
 
 fn rd_normalize(rd: local mut &RangeDecoder) !Error $inline {
     if rd.*.range < RC_TOP_VALUE {
-        if rd.*.pos >= rd.*.end : throw .truncated
+        let d = rd.*.data
+        let p = rd.*.pos
+        if p >= rd.*.end || p >= d.length : throw .truncated
         rd.*.range = rd.*.range << 8
-        rd.*.code = (rd.*.code << 8) | rd.*.data[rd.*.pos].to(u32)
-        rd.*.pos += 1
+        rd.*.code = (rd.*.code << 8) | d[p].to(u32)
+        rd.*.pos = p + 1
     }
 }
 
 fn rd_bit(rd: local mut &RangeDecoder, probs: local mut &[u16], idx: uint) uint !Error $inline {
-    let prob = probs[idx].to(u32)
-    let bound = (rd.*.range >> RC_BIT_MODEL_BITS) * prob
-    if rd.*.code < bound {
-        rd.*.range = bound
-        probs[idx] = (prob + ((RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS)).to(u16)
-        rd_normalize(rd) !>
-        return 0
-    } else {
-        rd.*.range -= bound
-        rd.*.code -= bound
-        probs[idx] = (prob - (prob >> RC_MOVE_BITS)).to(u16)
-        rd_normalize(rd) !>
-        return 1
-    }
-}
-
-fn rd_bit_arr(rd: local mut &RangeDecoder, probs: Array[u16], idx: uint) uint !Error $inline {
     let prob = probs[idx].to(u32)
     let bound = (rd.*.range >> RC_BIT_MODEL_BITS) * prob
     if rd.*.code < bound {
@@ -153,7 +140,9 @@ fn rd_direct_bits(rd: local mut &RangeDecoder, count: uint) uint !Error {
 fn rd_bit_tree(rd: local mut &RangeDecoder, probs: local mut &[u16], base_off: uint, num_bits: uint) uint !Error {
     let m: uint = 1
     each 0 .. num_bits as _ {
-        m = (m << 1) | (rd_bit(rd, probs, base_off + m) !>)
+        let idx = base_off + m
+        if $unlikely(idx >= probs.length) : throw .invalid_input
+        m = (m << 1) | (rd_bit(rd, probs, idx) !>)
     }
     return m - (1.to(uint) << num_bits)
 }
@@ -162,7 +151,9 @@ fn rd_reverse_bit_tree(rd: local mut &RangeDecoder, probs: local mut &[u16], bas
     let m: uint = 1
     let sym: uint = 0
     each 0 .. num_bits as i {
-        let bit = rd_bit(rd, probs, base_off + m) !>
+        let idx = base_off + m
+        if $unlikely(idx >= probs.length) : throw .invalid_input
+        let bit = rd_bit(rd, probs, idx) !>
         m = (m << 1) | bit
         sym = sym | (bit << i)
     }
@@ -219,23 +210,6 @@ class RangeEncoder {
         }
     }
 
-    fn encode_bit_arr(probs: Array[u16], idx: uint, bit: uint) $inline {
-        let prob = probs[idx].to(u32)
-        let bound = (this.range >> RC_BIT_MODEL_BITS) * prob
-        if bit == 0 {
-            this.range = bound
-            probs[idx] = (prob + ((RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS)).to(u16)
-        } else {
-            this.low += bound.to(u64)
-            this.range -= bound
-            probs[idx] = (prob - (prob >> RC_MOVE_BITS)).to(u16)
-        }
-        if this.range < RC_TOP_VALUE {
-            this.range = this.range << 8
-            this.shift_low()
-        }
-    }
-
     fn encode_direct_bits(val: uint, count: uint) {
         let i = count
         while i > 0 {
@@ -257,7 +231,8 @@ class RangeEncoder {
         while i > 0 {
             i -= 1
             let bit = (sym >> i) & 1
-            this.encode_bit(probs, base_off + m, bit)
+            let idx = base_off + m
+            if $likely(idx < probs.length) : this.encode_bit(probs, idx, bit)
             m = (m << 1) | bit
         }
     }
@@ -267,7 +242,8 @@ class RangeEncoder {
         let v = sym
         each 0 .. num_bits as _ {
             let bit = v & 1
-            this.encode_bit(probs, base_off + m, bit)
+            let idx = base_off + m
+            if $likely(idx < probs.length) : this.encode_bit(probs, idx, bit)
             m = (m << 1) | bit
             v = v >> 1
         }
@@ -389,7 +365,8 @@ class LzmaState {
             this.lit_probs.reserve(need)
             each 0 .. need as _ { this.lit_probs.append(RC_PROB_INIT) }
         } else {
-            each 0 .. need as i { this.lit_probs[i] = RC_PROB_INIT }
+            let lp_v = this.lit_probs.view()
+            each 0 .. lp_v.length as i { lp_v[i] = RC_PROB_INIT }
         }
     }
 

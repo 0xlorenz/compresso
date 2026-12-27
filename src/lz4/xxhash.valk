@@ -105,21 +105,23 @@ fn xxh_avalanche(h: u32) u32 $inline {
     + fn update(data: local &[u8]) {
         let len = data.length
         if len == 0 : return
+        let mlen = this.mem_len
+        if mlen >= 16 : return
         this.total += len.to(u64)
         let p: uint = 0
 
-        if this.mem_len + len < 16 {
+        if len < 16 - mlen {
             each 0 .. len as i {
-                this.mem[this.mem_len + i] = data[i]
+                this.mem[mlen + i] = data[i]
             }
-            this.mem_len += len
+            this.mem_len = mlen + len
             return
         }
 
-        if this.mem_len > 0 {
-            let need = 16 - this.mem_len
+        if mlen > 0 {
+            let need = 16 - mlen
             each 0 .. need as i {
-                this.mem[this.mem_len + i] = data[i]
+                this.mem[mlen + i] = data[i]
             }
             let mbuf: local &[u8] = this.mem
             this.v1 = xxh_round(this.v1, read_u32_le(mbuf, 0))
@@ -140,10 +142,12 @@ fn xxh_avalanche(h: u32) u32 $inline {
 
         if p < len {
             let rem = len - p
-            each 0 .. rem as i {
-                this.mem[i] = data[p + i]
+            if rem < 16 {
+                each 0 .. rem as i {
+                    this.mem[i] = data[p + i]
+                }
+                this.mem_len = rem
             }
-            this.mem_len = rem
         }
     }
 
@@ -157,14 +161,16 @@ fn xxh_avalanche(h: u32) u32 $inline {
         }
         h += this.total.to(u32)
 
+        let mlen = this.mem_len
+        if mlen >= 16 : mlen = 15
         let p: uint = 0
         let mbuf: local &[u8] = this.mem
-        while p + 4 <= this.mem_len {
+        while p + 4 <= mlen {
             h += read_u32_le(mbuf, p) * XXH_PRIME3
             h = rotl32(h, 17) * XXH_PRIME4
             p += 4
         }
-        while p < this.mem_len {
+        while p < mlen {
             h += this.mem[p].to(u32) * XXH_PRIME5
             h = rotl32(h, 11) * XXH_PRIME1
             p += 1

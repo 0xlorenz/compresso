@@ -18,7 +18,9 @@ fn read_u32_le(data: local &[u8], off: uint) u32 $inline {
 }
 
 fn snappy_match_len(src: local &[u8], a: uint, b: uint, len: uint) uint $inline {
+    if $unlikely(a > b || b > len || len > src.length) : return 4
     let max_len = len - b
+    if $unlikely(max_len < 4) : return max_len
     let m: uint = 4
     while m + 16 <= max_len {
         let eq = $mask_bits($eq($load[u8x16](src, a + m), $load[u8x16](src, b + m)))
@@ -41,11 +43,12 @@ fn snappy_match_len(src: local &[u8], a: uint, b: uint, len: uint) uint $inline 
 }
 
 fn copy_lit_fast(src: local &[u8], ip: uint, dst: local mut &[u8], op: uint, lit_len: uint) $inline {
-    if $likely(lit_len <= 16 && ip + 16 <= src.length && op + 16 <= dst.length) {
+    if $unlikely(ip > src.length || op > dst.length || lit_len > src.length - ip || lit_len > dst.length - op) : return
+    if $likely(lit_len <= 16 && src.length - ip >= 16 && dst.length - op >= 16) {
         $store(dst, op, $load[u8x16](src, ip))
         return
     }
-    if $likely(lit_len <= 32 && ip + 32 <= src.length && op + 32 <= dst.length) {
+    if $likely(lit_len <= 32 && src.length - ip >= 32 && dst.length - op >= 32) {
         $store(dst, op, $load[u8x16](src, ip))
         $store(dst, op + 16, $load[u8x16](src, ip + 16))
         return
@@ -54,14 +57,15 @@ fn copy_lit_fast(src: local &[u8], ip: uint, dst: local mut &[u8], op: uint, lit
 }
 
 fn copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, match_len: uint) $inline {
-    let mstart = op - offset
     let dlen = dst.length
+    if $unlikely(offset == 0 || offset > op || op > dlen || match_len > dlen - op) : return
+    let mstart = op - offset
     if $likely(offset >= 16) {
-        if $likely(match_len <= 16 && op + 16 <= dlen) {
+        if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
             return
         }
-        if $likely(match_len <= 32 && op + 32 <= dlen) {
+        if $likely(match_len <= 32 && dlen - op >= 32) {
             $store(dst, op, $load[u8x16](dst, mstart))
             $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
             return
@@ -82,11 +86,11 @@ fn copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, match_len: uint
         return
     }
     if $likely(offset >= 8) {
-        if $likely(match_len <= 8 && op + 8 <= dlen) {
+        if $likely(match_len <= 8 && dlen - op >= 8) {
             $store(dst, op, $load[u8x8](dst, mstart))
             return
         }
-        if $likely(match_len <= 16 && op + 16 <= dlen) {
+        if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x8](dst, mstart))
             $store(dst, op + 8, $load[u8x8](dst, mstart + 8))
             return
@@ -145,6 +149,7 @@ fn emit_literal_in(src: local &[u8], start: uint, n: uint, dst: local mut &[u8],
     if n == 0 : return op
     let p = op
     let dlen = dst.length
+    if $unlikely(p > dlen) : throw .too_large
     let nm1 = n - 1
     if $likely(nm1 < 60) {
         if $unlikely(p >= dlen) : throw .too_large
@@ -183,6 +188,7 @@ fn emit_literal_in(src: local &[u8], start: uint, n: uint, dst: local mut &[u8],
 }
 
 fn emit_copy_chunk_in(dst: local mut &[u8], op: uint, offset: uint, len: uint) uint !Error $inline {
+    if $unlikely(op > dst.length) : throw .too_large
     if $likely(len <= 11 && len >= 4 && offset < 2048) {
         if $unlikely(dst.length - op < 2) : throw .too_large
         dst[op] = (1 | ((len - 4) << 2) | ((offset >> 8) << 5)).to(u8)
@@ -227,6 +233,7 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
         table_bits += 1
     }
     let shift: u32 = (32 - table_bits).to(u32)
+    if shift < 18 : shift = 18
 
     let table: [u16 x 16384] = { 0... }
     let ip_limit = len - 15
@@ -266,7 +273,7 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
             ip += matched
             next_emit = ip
 
-            if ip >= ip_limit : break
+            if ip < 1 || ip >= ip_limit : break
 
             let prev_v = read_u32_fast(src, ip - 1)
             table[((prev_v * 0x1e35a7bd) >> shift).to(uint)] = (ip - 1).to(u16)

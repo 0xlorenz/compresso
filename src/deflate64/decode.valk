@@ -25,21 +25,25 @@ local struct BitState {
 
 fn ensure_bits(bs: local mut &BitState, count: uint) !Error $inline {
     if $likely(bs.*.nbits >= count) : return
-    if $likely(bs.*.pos + 8 <= bs.*.data.length) {
-        let w = $bitcast[u32x2]($load[u8x8](bs.*.data, bs.*.pos))
+    let d = bs.*.data
+    let p = bs.*.pos
+    if $likely(p <= d.length && d.length - p >= 8) {
+        let w = $bitcast[u32x2]($load[u8x8](d, p))
         let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
         let bytes = (63 - bs.*.nbits) >> 3
         let add_bits = bytes << 3
         let vmask = (1.to(u64) << add_bits.to(u64)) - 1
         bs.*.bits = bs.*.bits | ((v64 & vmask) << bs.*.nbits.to(u64))
-        bs.*.pos += bytes
+        bs.*.pos = p + bytes
         bs.*.nbits += add_bits
         if bs.*.nbits >= count : return
+        p = bs.*.pos
     }
     while bs.*.nbits < count {
-        if bs.*.pos >= bs.*.data.length : throw .truncated
-        bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
-        bs.*.pos += 1
+        if p >= d.length : throw .truncated
+        bs.*.bits = bs.*.bits | (d[p].to(u64) << bs.*.nbits.to(u64))
+        p += 1
+        bs.*.pos = p
         bs.*.nbits += 8
     }
 }
@@ -70,19 +74,22 @@ fn decode_symbol(bs: local mut &BitState, tree: HuffDecoder) uint !Error $inline
     if $unlikely(tree.empty) : throw .invalid_input
 
     if $unlikely(bs.*.nbits < D64_FAST_BITS) {
-        if $likely(bs.*.pos + 8 <= bs.*.data.length) {
-            let w = $bitcast[u32x2]($load[u8x8](bs.*.data, bs.*.pos))
+        let d = bs.*.data
+        let p = bs.*.pos
+        if $likely(p <= d.length && d.length - p >= 8) {
+            let w = $bitcast[u32x2]($load[u8x8](d, p))
             let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
             let bytes = (63 - bs.*.nbits) >> 3
             let add_bits = bytes << 3
             let vmask = (1.to(u64) << add_bits.to(u64)) - 1
             bs.*.bits = bs.*.bits | ((v64 & vmask) << bs.*.nbits.to(u64))
-            bs.*.pos += bytes
+            bs.*.pos = p + bytes
             bs.*.nbits += add_bits
         } else {
-            while bs.*.nbits < D64_FAST_BITS && bs.*.pos < bs.*.data.length {
-                bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
-                bs.*.pos += 1
+            while bs.*.nbits < D64_FAST_BITS && p < d.length {
+                bs.*.bits = bs.*.bits | (d[p].to(u64) << bs.*.nbits.to(u64))
+                p += 1
+                bs.*.pos = p
                 bs.*.nbits += 8
             }
         }
@@ -105,13 +112,17 @@ fn decode_symbol_slow(bs: local mut &BitState, tree: HuffDecoder) uint !Error $n
     let code: int = 0
     let first: int = 0
     let index: uint = 0
+    let max_l = tree.max_len
+    if max_l > D64_MAX_BITS : max_l = D64_MAX_BITS
 
-    each 1 .. tree.max_len as len {
+    each 1 .. max_l as len {
         let bit = read_bits(bs, 1) !>
         code = (code << 1) | bit.to(int)
         let count = tree.counts[len].to(int)
         if code - count < first {
-            return tree.symbols[index + (code - first).to(uint)].to(uint)
+            let si = index + (code - first).to(uint)
+            if si >= 288 : throw .invalid_input
+            return tree.symbols[si].to(uint)
         }
         index += count.to(uint)
         first = (first + count) << 1
@@ -120,14 +131,15 @@ fn decode_symbol_slow(bs: local mut &BitState, tree: HuffDecoder) uint !Error $n
 }
 
 fn d64_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, mlen: uint) $inline {
-    let mstart = op - dist
     let dlen = dst.length
+    if $unlikely(dist == 0 || dist > op || op > dlen || mlen > dlen - op) : return
+    let mstart = op - dist
     if $likely(dist >= 16) {
-        if $likely(mlen <= 16 && op + 16 <= dlen) {
+        if $likely(mlen <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
             return
         }
-        if $likely(mlen <= 32 && op + 32 <= dlen) {
+        if $likely(mlen <= 32 && dlen - op >= 32) {
             $store(dst, op, $load[u8x16](dst, mstart))
             $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
             return
@@ -173,17 +185,19 @@ fn read_dynamic_trees(bs: local mut &BitState, lit_tree: HuffDecoder, dist_tree:
     let hdist = read_bits(bs, 5) !> + 1
     let hclen = read_bits(bs, 4) !> + 4
 
-    if hlit > 286 || hdist > 32 : throw .invalid_input
+    if hlit > 286 || hdist > 32 || hclen > 19 : throw .invalid_input
 
     let cl_lens: [u8 x 19] = { 0... }
     each 0 .. hclen as i {
-        cl_lens[cl_order(i)] = (read_bits(bs, 3) !>).to(u8)
+        let cidx = cl_order(i)
+        if cidx < 19 : cl_lens[cidx] = (read_bits(bs, 3) !>).to(u8)
     }
 
     let cl_tree = HuffDecoder {}
     cl_tree.build(cl_lens, false) !>
 
     let total = hlit + hdist
+    if total > 320 : throw .invalid_input
     let lens: [u8 x 320] = { 0... }
     let idx: uint = 0
     while idx < total {
@@ -195,25 +209,25 @@ fn read_dynamic_trees(bs: local mut &BitState, lit_tree: HuffDecoder, dist_tree:
             if idx == 0 : throw .invalid_input
             let prev = lens[idx - 1]
             let rep = read_bits(bs, 2) !> + 3
-            if idx + rep > total : throw .invalid_input
-            each 0 .. rep as _ {
-                lens[idx] = prev
-                idx += 1
+            if rep > total - idx : throw .invalid_input
+            each 0 .. rep as j {
+                lens[idx + j] = prev
             }
+            idx += rep
         } else if sym == 17 {
             let rep = read_bits(bs, 3) !> + 3
-            if idx + rep > total : throw .invalid_input
-            each 0 .. rep as _ {
-                lens[idx] = 0
-                idx += 1
+            if rep > total - idx : throw .invalid_input
+            each 0 .. rep as j {
+                lens[idx + j] = 0
             }
+            idx += rep
         } else if sym == 18 {
             let rep = read_bits(bs, 7) !> + 11
-            if idx + rep > total : throw .invalid_input
-            each 0 .. rep as _ {
-                lens[idx] = 0
-                idx += 1
+            if rep > total - idx : throw .invalid_input
+            each 0 .. rep as j {
+                lens[idx + j] = 0
             }
+            idx += rep
         } else {
             throw .invalid_input
         }
@@ -260,12 +274,14 @@ fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             let rem = count
             while rem > 0 && bs.nbits >= 8 {
                 let b = read_bits(&bs, 8) ! { out.truncate(op); throw E }
+                if $unlikely(op >= dst.length) { out.truncate(op); throw .too_large }
                 dst[op] = b.to(u8)
                 op += 1
                 rem -= 1
             }
             if rem > 0 {
-                if rem > data.length - bs.pos { out.truncate(op); throw .truncated }
+                if bs.pos > data.length || rem > data.length - bs.pos { out.truncate(op); throw .truncated }
+                if op > dst.length || rem > dst.length - op { out.truncate(op); throw .too_large }
                 mem.copy(data.view(bs.pos, rem), dst.view(op, rem))
                 bs.pos += rem
                 op += rem
@@ -285,6 +301,7 @@ fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                         out.resize(dst.length * 2 + 64)
                         dst = out.view(0, out.length)
                     }
+                    if $unlikely(op >= dst.length) { out.truncate(op); throw .too_large }
                     dst[op] = sym.to(u8)
                     op += 1
                 } else if sym == 256 {

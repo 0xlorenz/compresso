@@ -53,10 +53,13 @@ local struct Bz2BitReader {
 }
 
 fn br_refill(br: local mut &Bz2BitReader, need: uint) !Error {
+    let d = br.*.data
+    let p = br.*.pos
     while br.*.nbits < need {
-        if br.*.pos >= br.*.data.length : throw .truncated
-        br.*.bits = (br.*.bits << 8) | br.*.data[br.*.pos].to(u64)
-        br.*.pos += 1
+        if p >= d.length : throw .truncated
+        br.*.bits = (br.*.bits << 8) | d[p].to(u64)
+        p += 1
+        br.*.pos = p
         br.*.nbits += 8
     }
 }
@@ -91,6 +94,7 @@ class Bz2HuffTable {
     max_len: uint (1)
 
     fn build(lens: local &[u8], alpha_size: uint) !Error {
+        if alpha_size == 0 || alpha_size > BZ2_MAX_ALPHA || alpha_size > lens.length : throw .invalid_input
         let min_l: uint = 21
         let max_l: uint = 0
         each 0 .. alpha_size as i {
@@ -99,17 +103,21 @@ class Bz2HuffTable {
             if l < min_l : min_l = l
             if l > max_l : max_l = l
         }
+        if min_l < 1 || max_l > BZ2_MAX_CODE_LEN || min_l > max_l : throw .invalid_input
         this.min_len = min_l
         this.max_len = max_l
 
         let pp: uint = 0
-        each min_l .. (max_l - min_l + 1) as len {
+        let len_v = min_l
+        while len_v <= max_l {
             each 0 .. alpha_size as sym {
-                if lens[sym].to(uint) == len {
+                if lens[sym].to(uint) == len_v {
+                    if pp >= BZ2_MAX_ALPHA : throw .invalid_input
                     this.perm[pp] = sym.to(u16)
                     pp += 1
                 }
             }
+            len_v += 1
         }
 
         each 0 .. 22 as i {
@@ -118,20 +126,25 @@ class Bz2HuffTable {
         }
 
         each 0 .. alpha_size as i {
-            this.base[lens[i].to(uint) + 1] += 1
+            let l = lens[i].to(uint)
+            if l <= BZ2_MAX_CODE_LEN : this.base[l + 1] += 1
         }
         each 1 .. 21 as i {
             this.base[i] += this.base[i - 1]
         }
 
         let vec: i32 = 0
-        each min_l .. (max_l - min_l + 1) as i {
-            vec += this.base[i + 1] - this.base[i]
-            this.limit[i] = vec - 1
+        let i_v = min_l
+        while i_v <= max_l {
+            vec += this.base[i_v + 1] - this.base[i_v]
+            this.limit[i_v] = vec - 1
             vec = vec << 1
+            i_v += 1
         }
-        each (min_l + 1) .. (max_l - min_l) as i {
-            this.base[i] = ((this.limit[i - 1] + 1) << 1) - this.base[i]
+        let b_v = min_l + 1
+        while b_v <= max_l {
+            this.base[b_v] = ((this.limit[b_v - 1] + 1) << 1) - this.base[b_v]
+            b_v += 1
         }
         // Check that codes don't overflow 2^max_l (vec was shifted once more after max_l)
         if vec > (2 << max_l).to(i32) : throw .invalid_input
@@ -142,17 +155,22 @@ class Bz2HuffTable {
         }
         let code: uint = 0
         let perm_idx: uint = 0
-        each min_l .. (max_l - min_l + 1) as len {
-            let count = (this.limit[len] + 1 - code.to(i32)).to(uint)
-            if len <= BZ2_FAST_BITS {
-                let shift = BZ2_FAST_BITS - len
+        let fl = min_l
+        while fl <= max_l {
+            let count = (this.limit[fl] + 1 - code.to(i32)).to(uint)
+            if fl <= BZ2_FAST_BITS {
+                let shift = BZ2_FAST_BITS - fl
                 let fill = 1.to(uint) << shift
                 each 0 .. count as _ {
+                    if perm_idx >= BZ2_MAX_ALPHA : throw .invalid_input
                     let sym = this.perm[perm_idx]
                     let base_idx = code << shift
                     each 0 .. fill as f {
-                        this.fast_sym[base_idx + f] = sym
-                        this.fast_len[base_idx + f] = len.to(u8)
+                        let fi = base_idx + f
+                        if fi < BZ2_FAST_SIZE {
+                            this.fast_sym[fi] = sym
+                            this.fast_len[fi] = fl.to(u8)
+                        }
                     }
                     code += 1
                     perm_idx += 1
@@ -162,6 +180,7 @@ class Bz2HuffTable {
                 perm_idx += count
             }
             code = code << 1
+            fl += 1
         }
     }
 }
@@ -169,9 +188,12 @@ class Bz2HuffTable {
 fn bz2_decode_sym(br: local mut &Bz2BitReader, tbl: Bz2HuffTable) uint !Error {
     // Fast path: peek 9 bits when available
     if br.*.nbits < BZ2_FAST_BITS {
-        while br.*.nbits < BZ2_FAST_BITS && br.*.pos < br.*.data.length {
-            br.*.bits = (br.*.bits << 8) | br.*.data[br.*.pos].to(u64)
-            br.*.pos += 1
+        let d = br.*.data
+        let p = br.*.pos
+        while br.*.nbits < BZ2_FAST_BITS && p < d.length {
+            br.*.bits = (br.*.bits << 8) | d[p].to(u64)
+            p += 1
+            br.*.pos = p
             br.*.nbits += 8
         }
     }
@@ -187,16 +209,72 @@ fn bz2_decode_sym(br: local mut &Bz2BitReader, tbl: Bz2HuffTable) uint !Error {
 
     // Slow path: bit-by-bit canonical decode
     let zn = tbl.min_len
+    let max_l = tbl.max_len
+    if zn < 1 || max_l > BZ2_MAX_CODE_LEN || zn > max_l : throw .invalid_input
     let zvec = (br_read_bits(br, zn) !>).to(i32)
-    while zvec > tbl.limit[zn] {
+    while zn <= max_l && zvec > tbl.limit[zn] {
         zn += 1
-        if zn > tbl.max_len : throw .invalid_input
+        if zn > max_l : throw .invalid_input
         let bit = br_read_bit(br) !>
         zvec = (zvec << 1) | bit.to(i32)
     }
+    if zn > max_l : throw .invalid_input
     let idx = zvec - tbl.base[zn]
     if idx < 0 || idx >= BZ2_MAX_ALPHA : throw .invalid_input
     return tbl.perm[idx.to(uint)].to(uint)
+}
+
+fn bz2_inverse_bwt(tt: local &[u32], nblock: uint, orig_ptr: uint, randomised: bool, out: ByteBuffer, out_start: uint, limit: uint) u32 !Error {
+    if orig_ptr >= nblock || nblock > tt.length : throw .invalid_input
+    let t_pos = tt[orig_ptr]
+    let block_crc: u32 = 0xffffffff
+    let prev_byte: int = -1
+    let run_len: uint = 0
+    let r_n_to_go: uint = 0
+    let r_t_pos: uint = 0
+
+    let remaining = nblock
+    while remaining > 0 {
+        let next_i = (t_pos >> 8).to(uint)
+        if $unlikely(next_i >= tt.length) : throw .invalid_input
+        t_pos = tt[next_i]
+        let b = (t_pos & 0xff).to(u8)
+        remaining -= 1
+
+        if randomised {
+            if r_n_to_go == 0 {
+                r_n_to_go = bz2_rnums[r_t_pos & 511].to(uint)
+                r_t_pos = (r_t_pos + 1) & 511
+            }
+            r_n_to_go -= 1
+            if r_n_to_go == 1 : b = b ^ 1
+        }
+
+        if run_len == 4 {
+            let count = b.to(uint)
+            if count > limit - (out.length - out_start) : throw .too_large
+            let rep_b = prev_byte.to(u8)
+            if count > 0 {
+                out.fill(rep_b, count)
+                each 0 .. count as _ {
+                    block_crc = bz2_crc_update(block_crc, rep_b)
+                }
+            }
+            prev_byte = -1
+            run_len = 0
+        } else {
+            if out.length - out_start >= limit : throw .too_large
+            out.write_byte(b)
+            block_crc = bz2_crc_update(block_crc, b)
+            if b.to(int) == prev_byte {
+                run_len += 1
+            } else {
+                prev_byte = b.to(int)
+                run_len = 1
+            }
+        }
+    }
+    return block_crc ^ 0xffffffff
 }
 
 // Reusable per-thread decoder scratch to avoid reallocating the 3.6 MB BWT table across calls.
@@ -282,13 +360,15 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                     let sub = br_read_bits(&br, 16) !>
                     each 0 .. 16 as j {
                         if ((sub >> (15 - j).to(u64)) & 1) != 0 {
-                            seq_to_unseq[n_in_use] = (i * 16 + j).to(u8)
-                            n_in_use += 1
+                            if n_in_use < 256 {
+                                seq_to_unseq[n_in_use] = (i * 16 + j).to(u8)
+                                n_in_use += 1
+                            }
                         }
                     }
                 }
             }
-            if n_in_use == 0 : throw .invalid_input
+            if n_in_use == 0 || n_in_use > 256 : throw .invalid_input
 
             let alpha_size = n_in_use + 2
             let eob = n_in_use + 1
@@ -309,6 +389,7 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                     j += 1
                     if j >= n_groups : throw .invalid_input
                 }
+                if j >= 6 : throw .invalid_input
                 let g = sel_mtf[j]
                 let k = j
                 while k > 0 {
@@ -320,6 +401,9 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             }
 
             // Decode Huffman code length tables
+            let tables_v = st.tables.view()
+            let sels_v = st.selectors.view()
+            if tables_v.length < n_groups || sels_v.length < n_selectors : throw .invalid_input
             let lens: [u8 x 258] = { 0... }
             each 0 .. n_groups as t {
                 let curr = (br_read_bits(&br, 5) !>).to(int)
@@ -334,7 +418,7 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                     }
                     lens[s] = curr.to(u8)
                 }
-                st.tables[t].build(lens, alpha_size) !>
+                tables_v[t].build(lens, alpha_size) !>
             }
 
             // Decode MTF + RLE2 symbols into BWT column (stored temporarily in low byte of st.tt)
@@ -346,7 +430,9 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
 
             let group_no: uint = 0
             let group_pos: uint = 0
-            let cur_tbl = st.tables[st.selectors[0].to(uint)]
+            let first_g = sels_v[0].to(uint)
+            if first_g >= tables_v.length : throw .invalid_input
+            let cur_tbl = tables_v[first_g]
 
             let nblock: uint = 0
             let sym = bz2_decode_sym(&br, cur_tbl) !>
@@ -365,12 +451,14 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                             group_pos = 0
                             group_no += 1
                             if group_no >= n_selectors : throw .invalid_input
-                            cur_tbl = st.tables[st.selectors[group_no].to(uint)]
+                            let g = sels_v[group_no].to(uint)
+                            if g >= tables_v.length : throw .invalid_input
+                            cur_tbl = tables_v[g]
                         }
                         group_pos += 1
                         sym = bz2_decode_sym(&br, cur_tbl) !>
                     }
-                    if run > block_size - nblock : throw .invalid_input
+                    if nblock > block_size || run > block_size - nblock : throw .invalid_input
                     let ch = mtf[0]
                     cftab[ch.to(uint) + 1] += run.to(u32)
                     let ch_u32 = ch.to(u32)
@@ -399,14 +487,17 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                         group_pos = 0
                         group_no += 1
                         if group_no >= n_selectors : throw .invalid_input
-                        cur_tbl = st.tables[st.selectors[group_no].to(uint)]
+                        let g = sels_v[group_no].to(uint)
+                        if g >= tables_v.length : throw .invalid_input
+                        cur_tbl = tables_v[g]
                     }
                     group_pos += 1
                     sym = bz2_decode_sym(&br, cur_tbl) !>
                 }
             }
 
-            if orig_ptr >= nblock : throw .invalid_input
+            let tt = st.tt.view()
+            if orig_ptr >= nblock || nblock > tt.length : throw .invalid_input
 
             // Prefix sums for LF-mapping
             each 1 .. 256 as i {
@@ -415,61 +506,14 @@ fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
 
             // Build compact LF-mapping in place: upper 24 bits = next index, low 8 bits = byte
             each 0 .. nblock as i {
-                let ch = (st.tt[i] & 0xff).to(uint)
+                let ch = (tt[i] & 0xff).to(uint)
                 let pos = cftab[ch].to(uint)
                 cftab[ch] += 1
-                st.tt[pos] = st.tt[pos] | (i.to(u32) << 8)
+                if $likely(pos < tt.length) : tt[pos] = tt[pos] | (i.to(u32) << 8)
             }
 
             // Inverse BWT + Inverse RLE1 + block CRC-32
-            let t_pos = st.tt[orig_ptr]
-            let block_crc: u32 = 0xffffffff
-            let prev_byte: int = -1
-            let run_len: uint = 0
-            let r_n_to_go: uint = 0
-            let r_t_pos: uint = 0
-
-            let remaining = nblock
-            while remaining > 0 {
-                t_pos = st.tt[(t_pos >> 8).to(uint)]
-                let b = (t_pos & 0xff).to(u8)
-                remaining -= 1
-
-                if randomised {
-                    if r_n_to_go == 0 {
-                        r_n_to_go = bz2_rnums[r_t_pos].to(uint)
-                        r_t_pos = (r_t_pos + 1) & 511
-                    }
-                    r_n_to_go -= 1
-                    if r_n_to_go == 1 : b = b ^ 1
-                }
-
-                if run_len == 4 {
-                    let count = b.to(uint)
-                    if count > limit - (out.length - out_start) : throw .too_large
-                    let rep_b = prev_byte.to(u8)
-                    if count > 0 {
-                        out.fill(rep_b, count)
-                        each 0 .. count as _ {
-                            block_crc = bz2_crc_update(block_crc, rep_b)
-                        }
-                    }
-                    prev_byte = -1
-                    run_len = 0
-                } else {
-                    if out.length - out_start >= limit : throw .too_large
-                    out.write_byte(b)
-                    block_crc = bz2_crc_update(block_crc, b)
-                    if b.to(int) == prev_byte {
-                        run_len += 1
-                    } else {
-                        prev_byte = b.to(int)
-                        run_len = 1
-                    }
-                }
-            }
-
-            block_crc = block_crc ^ 0xffffffff
+            let block_crc = bz2_inverse_bwt(tt, nblock, orig_ptr, randomised, out, out_start, limit) !>
             if block_crc != expected_block_crc : throw .checksum
             combined_crc = ((combined_crc << 1) | (combined_crc >> 31)) ^ block_crc
         }

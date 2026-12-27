@@ -64,10 +64,10 @@ fn decode_lzma2_slice(data: local &[u8], in_start: uint, dict_size: u32, out: By
                 throw .invalid_input
             }
 
-            if len - ip < 2 : throw .truncated
+            if ip > len || len - ip < 2 : throw .truncated
             let usize = read_u16_be(data, ip) + 1
             ip += 2
-            if usize > len - ip : throw .truncated
+            if ip > len || usize > len - ip : throw .truncated
             if usize > cap_limit - out.length : throw .too_large
             out.write(data.view(ip, usize))
             ip += usize
@@ -81,7 +81,7 @@ fn decode_lzma2_slice(data: local &[u8], in_start: uint, dict_size: u32, out: By
                 throw .invalid_input
             }
 
-            if len - ip < 4 : throw .truncated
+            if ip > len || len - ip < 4 : throw .truncated
             let uncomp_hi = (ctrl & 0x1f) << 16
             let uncomp_size = uncomp_hi + read_u16_be(data, ip) + 1
             let comp_size = read_u16_be(data, ip + 2) + 1

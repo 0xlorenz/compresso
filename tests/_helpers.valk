@@ -32,7 +32,7 @@ fn make_rle(byte: u8, count: uint) String {
 fn hex_decode(hex: local &[u8]) String {
     let buf = ByteBuffer.new(hex.length / 2)
     let i: uint = 0
-    while i + 1 < hex.length {
+    while i + 2 <= hex.length {
         let hi = hex_nibble(hex[i])
         let lo = hex_nibble(hex[i + 1])
         buf.write_byte(((hi << 4) | lo).to(u8))

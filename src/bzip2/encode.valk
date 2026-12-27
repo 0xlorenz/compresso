@@ -51,6 +51,7 @@ fn get_bz2_enc() Bz2EncState {
 // --- True O(n) Cyclic SA-IS (Suffix Array by Induced Sorting) for BWT ---
 
 fn sais_get_buckets_u8(s: local &[u8], n: uint, bkt: local mut &[i32], end: bool) {
+    if n > s.length || bkt.length < 256 : return
     each 0 .. 256 as i { bkt[i] = 0 }
     each 0 .. n as i { bkt[s[i].to(uint)] += 1 }
     let sum: i32 = 0
@@ -69,17 +70,21 @@ fn sais_get_buckets_u8(s: local &[u8], n: uint, bkt: local mut &[i32], end: bool
 }
 
 fn sais_induce_u8(s: local &[u8], sa: local mut &[i32], t: local &[u8], n: uint, bkt: local mut &[i32]) {
+    if n == 0 || n > s.length || n > sa.length || n > t.length || bkt.length < 256 : return
     // Pass 1: L-type (left-to-right)
     sais_get_buckets_u8(s, n, bkt, false)
     each 0 .. n as i {
         let v = sa[i]
         if v >= 0 {
             let j = v == 0 ? (n - 1) : (v.to(uint) - 1)
-            if t[j] == 0 {
+            if j < n && t[j] == 0 {
                 let c = s[j].to(uint)
-                let pos = bkt[c].to(uint)
-                bkt[c] += 1
-                sa[pos] = j.to(i32)
+                let p = bkt[c]
+                if p >= 0 {
+                    let pos = p.to(uint)
+                    bkt[c] = p + 1
+                    if pos < n : sa[pos] = j.to(i32)
+                }
             }
         }
     }
@@ -91,18 +96,23 @@ fn sais_induce_u8(s: local &[u8], sa: local mut &[i32], t: local &[u8], n: uint,
         let v = sa[i]
         if v >= 0 {
             let j = v == 0 ? (n - 1) : (v.to(uint) - 1)
-            if t[j] != 0 {
+            if j < n && t[j] != 0 {
                 let c = s[j].to(uint)
-                bkt[c] -= 1
-                sa[bkt[c].to(uint)] = j.to(i32)
+                let p = bkt[c] - 1
+                bkt[c] = p
+                if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = j.to(i32)
             }
         }
     }
 }
 
 fn sais_get_buckets_i32(s: local &[i32], n: uint, k: uint, bkt: local mut &[i32], end: bool) {
+    if n > s.length || k > bkt.length : return
     each 0 .. k as i { bkt[i] = 0 }
-    each 0 .. n as i { bkt[s[i].to(uint)] += 1 }
+    each 0 .. n as i {
+        let v = s[i]
+        if v >= 0 && v.to(uint) < k : bkt[v.to(uint)] += 1
+    }
     let sum: i32 = 0
     if end {
         each 0 .. k as i {
@@ -119,16 +129,23 @@ fn sais_get_buckets_i32(s: local &[i32], n: uint, k: uint, bkt: local mut &[i32]
 }
 
 fn sais_induce_i32(s: local &[i32], sa: local mut &[i32], t: local &[u8], n: uint, k: uint, bkt: local mut &[i32]) {
+    if n == 0 || n > s.length || n > sa.length || n > t.length || k > bkt.length : return
     sais_get_buckets_i32(s, n, k, bkt, false)
     each 0 .. n as i {
         let v = sa[i]
         if v >= 0 {
             let j = v == 0 ? (n - 1) : (v.to(uint) - 1)
-            if t[j] == 0 {
-                let c = s[j].to(uint)
-                let pos = bkt[c].to(uint)
-                bkt[c] += 1
-                sa[pos] = j.to(i32)
+            if j < n && t[j] == 0 {
+                let sv = s[j]
+                if sv >= 0 && sv.to(uint) < k {
+                    let c = sv.to(uint)
+                    let p = bkt[c]
+                    if p >= 0 {
+                        let pos = p.to(uint)
+                        bkt[c] = p + 1
+                        if pos < n : sa[pos] = j.to(i32)
+                    }
+                }
             }
         }
     }
@@ -139,10 +156,14 @@ fn sais_induce_i32(s: local &[i32], sa: local mut &[i32], t: local &[u8], n: uin
         let v = sa[i]
         if v >= 0 {
             let j = v == 0 ? (n - 1) : (v.to(uint) - 1)
-            if t[j] != 0 {
-                let c = s[j].to(uint)
-                bkt[c] -= 1
-                sa[bkt[c].to(uint)] = j.to(i32)
+            if j < n && t[j] != 0 {
+                let sv = s[j]
+                if sv >= 0 && sv.to(uint) < k {
+                    let c = sv.to(uint)
+                    let p = bkt[c] - 1
+                    bkt[c] = p
+                    if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = j.to(i32)
+                }
             }
         }
     }
@@ -150,7 +171,7 @@ fn sais_induce_i32(s: local &[i32], sa: local mut &[i32], t: local &[u8], n: uin
 
 // Recursive cyclic SA-IS on integer alphabet `0 .. k-1` (depth <= log2(n), total work strictly O(n)).
 fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
-    if n == 0 : return
+    if n == 0 || n > s.length || n > sa.length : return
     if n == 1 { sa[0] = 0; return }
 
     // Find any index where s[p] != s[(p + 1) % n]
@@ -162,7 +183,7 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
             break
         }
     }
-    if diff_pos == n {
+    if diff_pos >= n {
         // Purely constant cyclic string: any permutation is valid
         each 0 .. n as i { sa[i] = i.to(i32) }
         return
@@ -172,18 +193,21 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
     let t_arr = Array[u8].new(n)
     each 0 .. n as _ { t_arr.append(0) }
     let t: local mut &[u8] = t_arr
+    if t.length < n : return
 
     let nxt0 = diff_pos + 1 == n ? 0 : (diff_pos + 1)
     t[diff_pos] = s[diff_pos] < s[nxt0] ? 1 : 0
     let cur = diff_pos
     each 0 .. (n - 1) as _ {
         let prev = cur == 0 ? (n - 1) : (cur - 1)
-        if s[prev] < s[cur] {
-            t[prev] = 1
-        } else if s[prev] > s[cur] {
-            t[prev] = 0
-        } else {
-            t[prev] = t[cur]
+        if prev < n && cur < n {
+            if s[prev] < s[cur] {
+                t[prev] = 1
+            } else if s[prev] > s[cur] {
+                t[prev] = 0
+            } else {
+                t[prev] = t[cur]
+            }
         }
         cur = prev
     }
@@ -197,19 +221,25 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
             n1 += 1
         }
     }
+    if n1 == 0 || n1 > n : return
 
     let bkt_arr = Array[i32].new(k)
     each 0 .. k as _ { bkt_arr.append(0) }
     let bkt: local mut &[i32] = bkt_arr
+    if bkt.length < k : return
 
     // Place all LMS suffixes at the ends of their buckets
     each 0 .. n as i { sa[i] = -1 }
     sais_get_buckets_i32(s, n, k, bkt, true)
     each 0 .. n as i {
         if t[i] == 2 {
-            let c = s[i].to(uint)
-            bkt[c] -= 1
-            sa[bkt[c].to(uint)] = i.to(i32)
+            let sv = s[i]
+            if sv >= 0 && sv.to(uint) < k {
+                let c = sv.to(uint)
+                let p = bkt[c] - 1
+                bkt[c] = p
+                if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = i.to(i32)
+            }
         }
     }
 
@@ -219,10 +249,13 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
     // Compact sorted LMS positions into sa[0 .. n1)
     let m: uint = 0
     each 0 .. n as i {
-        let p = sa[i].to(uint)
-        if t[p] == 2 {
-            sa[m] = p.to(i32)
-            m += 1
+        let pv = sa[i]
+        if pv >= 0 {
+            let p = pv.to(uint)
+            if p < n && t[p] == 2 && m < n {
+                sa[m] = p.to(i32)
+                m += 1
+            }
         }
     }
 
@@ -230,12 +263,17 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
     let names_arr = Array[i32].new(n)
     each 0 .. n as _ { names_arr.append(-1) }
     let names: local mut &[i32] = names_arr
+    if names.length < n : return
 
     let name: i32 = 0
-    let prev_lms = sa[0].to(uint)
+    let prev_lms_v = sa[0]
+    if prev_lms_v < 0 || prev_lms_v.to(uint) >= n : return
+    let prev_lms = prev_lms_v.to(uint)
     names[prev_lms] = 0
     each 1 .. (n1 - 1) as i {
-        let cur_lms = sa[i].to(uint)
+        let cur_lms_v = sa[i]
+        if cur_lms_v < 0 || cur_lms_v.to(uint) >= n : break
+        let cur_lms = cur_lms_v.to(uint)
         let same = true
         let d: uint = 0
         while d <= n {
@@ -243,6 +281,7 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
             if pa >= n : pa -= n
             let pb = cur_lms + d
             if pb >= n : pb -= n
+            if pa >= n || pb >= n : break
             if s[pa] != s[pb] || t[pa] != t[pb] {
                 same = false
                 break
@@ -274,12 +313,14 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
     let sa1_arr = Array[i32].new(n1)
     each 0 .. n1 as _ { sa1_arr.append(0) }
     let sa1: local mut &[i32] = sa1_arr
+    if s1.length < n1 || lms_pos.length < n1 || sa1.length < n1 : return
 
     if k1 < n1 {
         sais_cyclic_i32(s1, sa1, n1, k1)
     } else {
         each 0 .. n1 as i {
-            sa1[s1[i].to(uint)] = i.to(i32)
+            let sv = s1[i]
+            if sv >= 0 && sv.to(uint) < n1 : sa1[sv.to(uint)] = i.to(i32)
         }
     }
 
@@ -289,17 +330,27 @@ fn sais_cyclic_i32(s: local &[i32], sa: local mut &[i32], n: uint, k: uint) {
     let ri = n1
     while ri > 0 {
         ri -= 1
-        let pos = lms_pos[sa1[ri].to(uint)].to(uint)
-        let c = s[pos].to(uint)
-        bkt[c] -= 1
-        sa[bkt[c].to(uint)] = pos.to(i32)
+        let si = sa1[ri]
+        if si >= 0 && si.to(uint) < n1 {
+            let pv = lms_pos[si.to(uint)]
+            if pv >= 0 && pv.to(uint) < n {
+                let pos = pv.to(uint)
+                let sv = s[pos]
+                if sv >= 0 && sv.to(uint) < k {
+                    let c = sv.to(uint)
+                    let p = bkt[c] - 1
+                    bkt[c] = p
+                    if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = pos.to(i32)
+                }
+            }
+        }
     }
     sais_induce_i32(s, sa, t, n, k, bkt)
 }
 
 // Top-level cyclic SA-IS specialized for byte alphabet `u8` (0..255).
 fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
-    if n == 0 : return
+    if n == 0 || n > s.length || n > sa.length : return
     if n == 1 { sa[0] = 0; return }
 
     let diff_pos: uint = n
@@ -310,7 +361,7 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
             break
         }
     }
-    if diff_pos == n {
+    if diff_pos >= n {
         each 0 .. n as i { sa[i] = i.to(i32) }
         return
     }
@@ -318,18 +369,21 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
     let t_arr = Array[u8].new(n)
     each 0 .. n as _ { t_arr.append(0) }
     let t: local mut &[u8] = t_arr
+    if t.length < n : return
 
     let nxt0 = diff_pos + 1 == n ? 0 : (diff_pos + 1)
     t[diff_pos] = s[diff_pos] < s[nxt0] ? 1 : 0
     let cur = diff_pos
     each 0 .. (n - 1) as _ {
         let prev = cur == 0 ? (n - 1) : (cur - 1)
-        if s[prev] < s[cur] {
-            t[prev] = 1
-        } else if s[prev] > s[cur] {
-            t[prev] = 0
-        } else {
-            t[prev] = t[cur]
+        if prev < n && cur < n {
+            if s[prev] < s[cur] {
+                t[prev] = 1
+            } else if s[prev] > s[cur] {
+                t[prev] = 0
+            } else {
+                t[prev] = t[cur]
+            }
         }
         cur = prev
     }
@@ -342,6 +396,7 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
             n1 += 1
         }
     }
+    if n1 == 0 || n1 > n : return
 
     let bkt: [i32 x 256] = { 0... }
     each 0 .. n as i { sa[i] = -1 }
@@ -349,8 +404,9 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
     each 0 .. n as i {
         if t[i] == 2 {
             let c = s[i].to(uint)
-            bkt[c] -= 1
-            sa[bkt[c].to(uint)] = i.to(i32)
+            let p = bkt[c] - 1
+            bkt[c] = p
+            if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = i.to(i32)
         }
     }
 
@@ -358,22 +414,30 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
 
     let m: uint = 0
     each 0 .. n as i {
-        let p = sa[i].to(uint)
-        if t[p] == 2 {
-            sa[m] = p.to(i32)
-            m += 1
+        let pv = sa[i]
+        if pv >= 0 {
+            let p = pv.to(uint)
+            if p < n && t[p] == 2 && m < n {
+                sa[m] = p.to(i32)
+                m += 1
+            }
         }
     }
 
     let names_arr = Array[i32].new(n)
     each 0 .. n as _ { names_arr.append(-1) }
     let names: local mut &[i32] = names_arr
+    if names.length < n : return
 
     let name: i32 = 0
-    let prev_lms = sa[0].to(uint)
+    let prev_lms_v = sa[0]
+    if prev_lms_v < 0 || prev_lms_v.to(uint) >= n : return
+    let prev_lms = prev_lms_v.to(uint)
     names[prev_lms] = 0
     each 1 .. (n1 - 1) as i {
-        let cur_lms = sa[i].to(uint)
+        let cur_lms_v = sa[i]
+        if cur_lms_v < 0 || cur_lms_v.to(uint) >= n : break
+        let cur_lms = cur_lms_v.to(uint)
         let same = true
         let d: uint = 0
         while d <= n {
@@ -381,6 +445,7 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
             if pa >= n : pa -= n
             let pb = cur_lms + d
             if pb >= n : pb -= n
+            if pa >= n || pb >= n : break
             if s[pa] != s[pb] || t[pa] != t[pb] {
                 same = false
                 break
@@ -411,12 +476,14 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
     let sa1_arr = Array[i32].new(n1)
     each 0 .. n1 as _ { sa1_arr.append(0) }
     let sa1: local mut &[i32] = sa1_arr
+    if s1.length < n1 || lms_pos.length < n1 || sa1.length < n1 : return
 
     if k1 < n1 {
         sais_cyclic_i32(s1, sa1, n1, k1)
     } else {
         each 0 .. n1 as i {
-            sa1[s1[i].to(uint)] = i.to(i32)
+            let sv = s1[i]
+            if sv >= 0 && sv.to(uint) < n1 : sa1[sv.to(uint)] = i.to(i32)
         }
     }
 
@@ -425,21 +492,29 @@ fn sais_cyclic_u8(s: local &[u8], sa: local mut &[i32], n: uint) {
     let ri = n1
     while ri > 0 {
         ri -= 1
-        let pos = lms_pos[sa1[ri].to(uint)].to(uint)
-        let c = s[pos].to(uint)
-        bkt[c] -= 1
-        sa[bkt[c].to(uint)] = pos.to(i32)
+        let si = sa1[ri]
+        if si >= 0 && si.to(uint) < n1 {
+            let pv = lms_pos[si.to(uint)]
+            if pv >= 0 && pv.to(uint) < n {
+                let pos = pv.to(uint)
+                let c = s[pos].to(uint)
+                let p = bkt[c] - 1
+                bkt[c] = p
+                if p >= 0 && p.to(uint) < n : sa[p.to(uint)] = pos.to(i32)
+            }
+        }
     }
     sais_induce_u8(s, sa, t, n, bkt)
 }
 
 fn bwt_sort(st: Bz2EncState, n: uint) uint {
-    if n == 0 : return 0
+    if n == 0 || n > st.block.length : return 0
     st.sa.clear()
     st.sa.reserve(n)
     each 0 .. n as _ { st.sa.append(0) }
     let blk = st.block.view(0, n)
     let sa: local mut &[i32] = st.sa
+    if sa.length < n : return 0
     sais_cyclic_u8(blk, sa, n)
     each 0 .. n as i {
         if sa[i] == 0 : return i
@@ -450,6 +525,7 @@ fn bwt_sort(st: Bz2EncState, n: uint) uint {
 // O(k log k) min-heap length-limited canonical Huffman builder (1..max_bits).
 fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_size: uint, max_bits: uint) {
     let k = alpha_size
+    if k == 0 || k > 258 || k > freqs.length || k > out_lens.length || max_bits == 0 || max_bits > 20 : return
     let total_nodes = k * 2 - 1
     let weight: [u64 x 520] = { 0... }
     let parent: [i16 x 520] = { -1... }
@@ -466,12 +542,23 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
     while hi > 0 {
         hi -= 1
         let cur = hi
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 520 || hc >= 520 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 520 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -481,17 +568,28 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
     }
 
     let next_node = k
-    while next_node < total_nodes {
+    while next_node < total_nodes && next_node < 520 && heap_len >= 2 {
         let min1 = heap[0].to(uint)
         heap_len -= 1
         heap[0] = heap[heap_len]
         let cur: uint = 0
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 520 || hc >= 520 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 520 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -500,6 +598,7 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
         }
 
         let min2 = heap[0].to(uint)
+        if min1 >= 520 || min2 >= 520 : break
         parent[min1] = next_node.to(i16)
         parent[min2] = next_node.to(i16)
         weight[next_node] = weight[min1] + weight[min2]
@@ -507,12 +606,23 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
         next_node += 1
 
         cur = 0
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 520 || hc >= 520 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 520 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -525,7 +635,7 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
     each 0 .. k as i {
         let d: uint = 0
         let cur = i
-        while parent[cur] >= 0 {
+        while cur < 520 && parent[cur] >= 0 {
             d += 1
             cur = parent[cur].to(uint)
         }
@@ -553,6 +663,7 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
                     best = i
                 }
             }
+            if best >= k : break
             let shift = (max_bits - out_lens[best].to(uint) - 1).to(u64)
             out_lens[best] += 1
             kraft -= 1.to(u64) << shift
@@ -571,7 +682,7 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
                     }
                 }
             }
-            if best == k : break
+            if best >= k : break
             let gain = 1.to(u64) << (max_bits - out_lens[best].to(uint)).to(u64)
             out_lens[best] -= 1
             kraft += gain
@@ -580,6 +691,7 @@ fn build_bz2_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], alpha_
 }
 
 fn build_msb_huff_codes(lens: local &[u8], out_codes: local mut &[u32], alpha_size: uint) {
+    if alpha_size == 0 || alpha_size > lens.length || alpha_size > out_codes.length : return
     let min_l: uint = 21
     let max_l: uint = 0
     each 0 .. alpha_size as i {
@@ -589,14 +701,16 @@ fn build_msb_huff_codes(lens: local &[u8], out_codes: local mut &[u32], alpha_si
     }
 
     let code: u32 = 0
-    each min_l .. (max_l - min_l + 1) as len {
+    let len_v = min_l
+    while len_v <= max_l {
         each 0 .. alpha_size as sym {
-            if lens[sym].to(uint) == len {
+            if lens[sym].to(uint) == len_v {
                 out_codes[sym] = code
                 code += 1
             }
         }
         code = code << 1
+        len_v += 1
     }
 }
 
@@ -613,6 +727,7 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
     bw.write_bits(orig_ptr.to(u64), 24)
 
     let blk = st.block.view(0, n)
+    if blk.length < n : return
     let in_use: [bool x 256] = { false... }
     each 0 .. n as i {
         in_use[blk[i].to(uint)] = true
@@ -647,6 +762,7 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
         }
     }
 
+    if n_in_use > 256 : n_in_use = 256
     let alpha_size = n_in_use + 2
     let eob = (n_in_use + 1).to(u16)
 
@@ -656,10 +772,13 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
     st.mtf_syms.clear()
     let sym_freqs: [u32 x 258] = { 0... }
     let zpend: uint = 0
-    let sa = st.sa
+    let sa = st.sa.view()
+    if sa.length < n || blk.length < n : return
 
     each 0 .. n as i {
-        let s_idx = sa[i].to(uint)
+        let sv = sa[i]
+        if sv < 0 || sv.to(uint) >= n : continue
+        let s_idx = sv.to(uint)
         let prev_idx = s_idx == 0 ? (n - 1) : (s_idx - 1)
         let seq = unseq_to_seq[blk[prev_idx].to(uint)]
 
@@ -679,7 +798,7 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
             }
 
             let pos: uint = 1
-            while mtf[pos] != seq { pos += 1 }
+            while pos < 255 && mtf[pos] != seq { pos += 1 }
             let k = pos
             while k > 0 {
                 mtf[k] = mtf[k - 1]
@@ -688,7 +807,7 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
             mtf[0] = seq
             let out_sym = (pos + 1).to(u16)
             st.mtf_syms.append(out_sym)
-            sym_freqs[out_sym.to(uint)] += 1
+            if out_sym.to(uint) < 258 : sym_freqs[out_sym.to(uint)] += 1
         }
     }
 
@@ -706,7 +825,8 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
     st.mtf_syms.append(eob)
     sym_freqs[eob.to(uint)] += 1
 
-    let n_mtf = st.mtf_syms.length
+    let mtf_syms = st.mtf_syms.view()
+    let n_mtf = mtf_syms.length
     let n_selectors = (n_mtf + BZ2_GROUP_SIZE - 1) / BZ2_GROUP_SIZE
     let n_groups: uint = n_mtf < 200 ? 2 : (n_mtf < 600 ? 3 : (n_mtf < 1200 ? 4 : (n_mtf < 2400 ? 5 : 6)))
 
@@ -724,7 +844,7 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
         }
         if ge > gs + 1 && g_idx != 0 && g_idx != n_groups - 1 && ((n_groups - g_idx) & 1) == 1 {
             ge -= 1
-            acc -= sym_freqs[ge].to(uint)
+            if ge < 258 : acc -= sym_freqs[ge].to(uint)
         }
         each 0 .. alpha_size as s {
             table_lens[g_idx][s] = (s >= gs && s < ge) ? 1 : 15
@@ -737,6 +857,8 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
     st.selectors.clear()
     st.selectors.reserve(n_selectors)
     each 0 .. n_selectors as _ { st.selectors.append(0) }
+    let sels = st.selectors.view()
+    if sels.length < n_selectors : return
 
     let rfreqs: [[u32 x 258] x 6] = { { 0... }... }
     each 0 .. 4 as _ {
@@ -756,7 +878,8 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
                 let cost: uint = 0
                 let p = pos
                 while p < end {
-                    cost += table_lens[t][st.mtf_syms[p].to(uint)].to(uint)
+                    let sym = mtf_syms[p].to(uint)
+                    if sym < 258 : cost += table_lens[t][sym].to(uint)
                     p += 1
                 }
                 if cost < best_cost {
@@ -765,12 +888,15 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
                 }
             }
 
-            st.selectors[sel_idx] = best_t.to(u8)
+            if sel_idx < sels.length : sels[sel_idx] = best_t.to(u8)
             sel_idx += 1
-            let p = pos
-            while p < end {
-                rfreqs[best_t][st.mtf_syms[p].to(uint)] += 1
-                p += 1
+            if best_t < 6 {
+                let p = pos
+                while p < end {
+                    let sym = mtf_syms[p].to(uint)
+                    if sym < 258 : rfreqs[best_t][sym] += 1
+                    p += 1
+                }
             }
             pos = end
         }
@@ -785,9 +911,9 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
 
     let sel_mtf: [u8 x 6] = { 0, 1, 2, 3, 4, 5 }
     each 0 .. n_selectors as i {
-        let want = st.selectors[i]
+        let want = sels[i]
         let j: uint = 0
-        while sel_mtf[j] != want { j += 1 }
+        while j < 5 && sel_mtf[j] != want { j += 1 }
         let k = j
         while k > 0 {
             sel_mtf[k] = sel_mtf[k - 1]
@@ -825,13 +951,15 @@ fn emit_bz2_block(bw: Bz2BitWriter, st: Bz2EncState, block_crc: u32) {
     while pos < n_mtf {
         let end = pos + BZ2_GROUP_SIZE
         if end > n_mtf : end = n_mtf
-        let t = st.selectors[sel_idx].to(uint)
+        let t = sel_idx < sels.length ? sels[sel_idx].to(uint) : 0
         sel_idx += 1
-        let p = pos
-        while p < end {
-            let sym = st.mtf_syms[p].to(uint)
-            bw.write_bits(table_codes[t][sym].to(u64), table_lens[t][sym].to(uint))
-            p += 1
+        if t < 6 {
+            let p = pos
+            while p < end {
+                let sym = mtf_syms[p].to(uint)
+                if sym < 258 : bw.write_bits(table_codes[t][sym].to(u64), table_lens[t][sym].to(uint))
+                p += 1
+            }
         }
         pos = end
     }

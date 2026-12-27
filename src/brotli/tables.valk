@@ -188,12 +188,14 @@ class BrHuffTree {
         this.symbols.clear()
         this.symbols.reserve(nonzero)
         each 0 .. nonzero as _ { this.symbols.append(0) }
+        let syms_v = this.symbols.view()
 
         each 0 .. n as sym {
             let l = lens[sym].to(uint)
-            if l > 0 {
+            if l > 0 && l <= BR_MAX_HUFF_BITS {
                 let idx = offs[l].to(uint)
-                this.symbols[idx] = sym.to(u16)
+                if idx >= syms_v.length : throw .invalid_input
+                syms_v[idx] = sym.to(u16)
                 offs[l] += 1
             }
         }
@@ -202,12 +204,14 @@ class BrHuffTree {
         each 0 .. BR_FAST_SIZE as i { this.fast[i] = 0 }
         let code: u32 = 0
         let sym_idx: uint = 0
+        if max_l > BR_MAX_HUFF_BITS : throw .invalid_input
         each 1 .. max_l as len {
             let cnt = this.counts[len].to(uint)
             if len <= BR_FAST_BITS {
                 let step: uint = 1.to(uint) << len
                 each 0 .. cnt as _ {
-                    let entry = (this.symbols[sym_idx] << 4) | len.to(u16)
+                    if sym_idx >= syms_v.length : throw .invalid_input
+                    let entry = (syms_v[sym_idx] << 4) | len.to(u16)
                     let rev = br_reverse_bits(code, len).to(uint)
                     let idx = rev
                     while idx < BR_FAST_SIZE {
@@ -229,12 +233,13 @@ class BrHuffTree {
 // Allocation-free stack-backed length-limited canonical Huffman builder (alphabet up to 704).
 fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bits: uint) {
     let n = freqs.length
+    if n > 704 || n > out_lens.length || max_bits == 0 || max_bits > 15 : return
     each 0 .. n as i { out_lens[i] = 0 }
 
     let active: [u16 x 704] = { 0... }
     let k: uint = 0
     each 0 .. n as i {
-        if freqs[i] > 0 {
+        if freqs[i] > 0 && k < 704 {
             active[k] = i.to(u16)
             k += 1
         }
@@ -242,9 +247,11 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
 
     if k == 0 : return
     if k == 1 {
-        out_lens[active[0].to(uint)] = 1
+        let s0 = active[0].to(uint)
+        if s0 < n : out_lens[s0] = 1
         return
     }
+    if k > 704 : return
 
     // Min-heap Huffman tree in O(k log k) on stack (k <= 704 -> max 1408 nodes)
     let total_nodes = k * 2 - 1
@@ -254,7 +261,8 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     let heap_len: uint = k
 
     each 0 .. k as i {
-        weight[i] = freqs[active[i].to(uint)].to(u64)
+        let sym = active[i].to(uint)
+        weight[i] = sym < n ? freqs[sym].to(u64) : 0
         heap[i] = i.to(u16)
     }
 
@@ -263,12 +271,23 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     while hi > 0 {
         hi -= 1
         let cur = hi
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 1408 || hc >= 1408 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 1408 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -278,18 +297,29 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     }
 
     let next_node = k
-    while next_node < total_nodes {
+    while next_node < total_nodes && next_node < 1408 && heap_len >= 2 {
         // Pop min1
         let min1 = heap[0].to(uint)
         heap_len -= 1
         heap[0] = heap[heap_len]
         let cur: uint = 0
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 1408 || hc >= 1408 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 1408 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -299,6 +329,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
 
         // Replace root (min2) with merged node and sift down
         let min2 = heap[0].to(uint)
+        if min1 >= 1408 || min2 >= 1408 : break
         parent[min1] = next_node.to(i16)
         parent[min2] = next_node.to(i16)
         weight[next_node] = weight[min1] + weight[min2]
@@ -306,12 +337,23 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
         next_node += 1
 
         cur = 0
-        while true {
+        while cur < heap_len {
             let l = (cur << 1) + 1
             if l >= heap_len : break
             let r = l + 1
-            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
-            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+            let hl = heap[l].to(uint)
+            let hc = heap[cur].to(uint)
+            if hl >= 1408 || hc >= 1408 : break
+            let sm = l
+            let hsm = hl
+            if r < heap_len {
+                let hr = heap[r].to(uint)
+                if hr < 1408 && weight[hr] < weight[hl] {
+                    sm = r
+                    hsm = hr
+                }
+            }
+            if weight[hsm] < weight[hc] {
                 let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
                 cur = sm
             } else {
@@ -325,7 +367,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     each 0 .. k as i {
         let d: uint = 0
         let cur = i
-        while parent[cur] >= 0 {
+        while cur < 1408 && parent[cur] >= 0 {
             d += 1
             cur = parent[cur].to(uint)
         }
@@ -352,6 +394,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
                     best = i
                 }
             }
+            if best >= k : break
             let shift = (max_bits - depths[best].to(uint) - 1).to(u64)
             depths[best] += 1
             kraft -= 1.to(u64) << shift
@@ -370,7 +413,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
                     }
                 }
             }
-            if best == k : break
+            if best >= k : break
             let gain = 1.to(u64) << (max_bits - depths[best].to(uint)).to(u64)
             depths[best] -= 1
             kraft += gain
@@ -378,15 +421,17 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     }
 
     each 0 .. k as i {
-        out_lens[active[i].to(uint)] = depths[i]
+        let sym = active[i].to(uint)
+        if sym < n : out_lens[sym] = depths[i]
     }
 }
 
 fn build_br_huff_codes(lens: local &[u8], out_codes: local mut &[u16], max_bits: uint) {
+    if lens.length > out_codes.length || max_bits > 15 : return
     let bl_count: [u16 x 16] = { 0... }
     each 0 .. lens.length as i {
         let l = lens[i].to(uint)
-        if l > 0 : bl_count[l] += 1
+        if l > 0 && l <= 15 : bl_count[l] += 1
     }
 
     let next_code: [u32 x 16] = { 0... }
@@ -398,7 +443,7 @@ fn build_br_huff_codes(lens: local &[u8], out_codes: local mut &[u16], max_bits:
 
     each 0 .. lens.length as sym {
         let l = lens[sym].to(uint)
-        if l > 0 {
+        if l > 0 && l <= 15 {
             let c = next_code[l]
             next_code[l] += 1
             out_codes[sym] = br_reverse_bits(c, l).to(u16)

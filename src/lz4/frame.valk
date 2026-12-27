@@ -217,7 +217,7 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         }
 
         while true {
-            if len - ip < 4 : throw .truncated
+            if ip > len || len - ip < 4 : throw .truncated
             let raw_bsize = read_u32_le(data, ip)
             ip += 4
 
@@ -256,7 +256,7 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         }
 
         if has_content_checksum {
-            if len - ip < 4 : throw .truncated
+            if ip > len || len - ip < 4 : throw .truncated
             let expected_cc = read_u32_le(data, ip)
             ip += 4
             let actual_cc = xxh32_bytebuffer(out, frame_out_start, produced)

@@ -1,5 +1,4 @@
 use valk.io
-use valk.mem
 
 // RFC 7932 Brotli encoder — fast full-window direct hash table (q1..q4) and hash chains (q5..q11),
 // 16-byte SIMD match extension, and stack-allocated O(k log k) Huffman builder.
@@ -85,6 +84,7 @@ fn write_mlen_header(bw: BrBitWriter, mlen: uint, is_last: bool, is_uncompressed
 }
 
 fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
+    if alphabet_size > lens.length || alphabet_size > 704 : return
     let active: [u16 x 5] = { 0... }
     let n: uint = 0
     each 0 .. alphabet_size as sym {
@@ -115,9 +115,9 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
             let s0 = active[0].to(uint)
             let s1 = active[1].to(uint)
             let s2 = active[2].to(uint)
-            if lens[s1] == 1 {
+            if s1 < lens.length && lens[s1] == 1 {
                 let tmp = s0; s0 = s1; s1 = tmp
-            } else if lens[s2] == 1 {
+            } else if s2 < lens.length && lens[s2] == 1 {
                 let tmp = s0; s0 = s2; s2 = tmp
             }
             bw.write_bits(s0.to(u64), abits)
@@ -128,7 +128,10 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
             let a1 = active[1].to(uint)
             let a2 = active[2].to(uint)
             let a3 = active[3].to(uint)
-            let all_two = lens[a0] == 2 && lens[a1] == 2 && lens[a2] == 2 && lens[a3] == 2
+            let all_two = false
+            if a0 < lens.length && a1 < lens.length && a2 < lens.length && a3 < lens.length {
+                all_two = lens[a0] == 2 && lens[a1] == 2 && lens[a2] == 2 && lens[a3] == 2
+            }
             if all_two {
                 bw.write_bits(a0.to(u64), abits)
                 bw.write_bits(a1.to(u64), abits)
@@ -138,10 +141,14 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
             } else {
                 let ord: [uint x 4] = { a0, a1, a2, a3 }
                 each 0 .. 4 as i {
-                    each (i + 1) .. (3 - i) as j {
-                        if lens[ord[j]] < lens[ord[i]] {
+                    let j = i + 1
+                    while j < 4 {
+                        let oi = ord[i]
+                        let oj = ord[j]
+                        if oi < lens.length && oj < lens.length && lens[oj] < lens[oi] {
                             let tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp
                         }
+                        j += 1
                     }
                 }
                 each 0 .. 4 as i { bw.write_bits(ord[i].to(u64), abits) }
@@ -153,6 +160,7 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
 
     let trimmed = alphabet_size
     while trimmed > 0 && lens[trimmed - 1] == 0 { trimmed -= 1 }
+    if trimmed > lens.length : trimmed = lens.length
 
     let rle_syms: [u8 x 704] = { 0... }
     let rle_extra: [u8 x 704] = { 0... }
@@ -166,14 +174,14 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
                 let digits: [u8 x 12] = { 0... }
                 let ndig: uint = 0
                 let x = run - 2
-                while x > 0 {
+                while x > 0 && ndig < 12 {
                     x -= 1
                     digits[ndig] = (x & 7).to(u8)
                     ndig += 1
                     x = x >> 3
                 }
                 let d = ndig
-                while d > 0 {
+                while d > 0 && rle_len < 704 {
                     d -= 1
                     rle_syms[rle_len] = 17
                     rle_extra[rle_len] = digits[d]
@@ -181,22 +189,30 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
                 }
             } else {
                 each 0 .. run as _ {
-                    rle_syms[rle_len] = 0
-                    rle_extra[rle_len] = 0
-                    rle_len += 1
+                    if rle_len < 704 {
+                        rle_syms[rle_len] = 0
+                        rle_extra[rle_len] = 0
+                        rle_len += 1
+                    }
                 }
             }
             i += run
         } else {
-            rle_syms[rle_len] = lens[i]
-            rle_extra[rle_len] = 0
-            rle_len += 1
+            if rle_len < 704 {
+                rle_syms[rle_len] = lens[i]
+                rle_extra[rle_len] = 0
+                rle_len += 1
+            }
             i += 1
         }
     }
 
+    if rle_len > 704 : rle_len = 704
     let cl_freqs: [u32 x 18] = { 0... }
-    each 0 .. rle_len as r { cl_freqs[rle_syms[r].to(uint)] += 1 }
+    each 0 .. rle_len as r {
+        let s = rle_syms[r].to(uint)
+        if s < 18 : cl_freqs[s] += 1
+    }
     let cl_lens: [u8 x 18] = { 0... }
     build_br_huff_lengths(cl_freqs, cl_lens, 5)
 
@@ -212,10 +228,12 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
     let k: uint = 0
     while k < 18 && space > 0 {
         let sym = br_cl_order[k].to(uint)
-        let l = cl_lens[sym].to(uint)
-        bw.write_bits(cl_fixed_val[l].to(u64), cl_fixed_bits[l].to(uint))
-        if l > 0 {
-            space -= 32 >> l.to(int)
+        if sym < 18 {
+            let l = cl_lens[sym].to(uint)
+            if l < 6 : bw.write_bits(cl_fixed_val[l].to(u64), cl_fixed_bits[l].to(uint))
+            if l > 0 {
+                space -= 32 >> l.to(int)
+            }
         }
         k += 1
     }
@@ -225,7 +243,7 @@ fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
 
     each 0 .. rle_len as r {
         let s = rle_syms[r].to(uint)
-        if cl_nonzero > 1 {
+        if cl_nonzero > 1 && s < 18 {
             bw.write_bits(cl_codes[s].to(u64), cl_lens[s].to(uint))
         }
         if s == 17 {
@@ -345,7 +363,9 @@ fn br_hash4(v: u32) uint $inline {
 }
 
 fn br_match_len(data: local &[u8], a: uint, b: uint, end: uint) uint $inline {
+    if $unlikely(a > b || b > end || end > data.length) : return 4
     let max_len = end - b
+    if $unlikely(max_len < 4) : return max_len
     let m: uint = 4
     while m + 16 <= max_len {
         let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
@@ -399,8 +419,8 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
     let use_chains = quality >= 5
     let ws = get_br_enc_ws()
     ws.prepare_hash(use_chains)
-    let head = ws.head
-    let prev = ws.prev
+    let head = ws.head.view()
+    if head.length < BR_HASH_SIZE : return
 
     let max_chain: uint = quality <= 4 ? 1 : (quality <= 6 ? 8 : (quality <= 9 ? 32 : 96))
     let max_dist = use_chains ? (window_size < BR_CHAIN_SIZE ? window_size : BR_CHAIN_SIZE) : window_size
@@ -429,148 +449,52 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
         let total_lit_bytes: uint = 0
         if !use_chains {
             // Fast direct-mapped full-window LZ77 matcher (q1..q4) — mirrors libbrotli fast mode!
-            while pos + 8 <= block_end {
-                let skip: uint = 32
-                let cand: uint = 0
-                let found = false
+            if block_end >= 8 {
+                let fast_lim = block_end - 8
+                while pos <= fast_lim {
+                    let skip: uint = 32
+                    let cand: uint = 0
+                    let found = false
 
-                while pos + 8 <= block_end {
-                    let v = br_read_u32(data, pos)
-                    let h = br_hash4(v)
-                    let prev_p = head[h]
-                    head[h] = pos.to(i32)
+                    while pos <= fast_lim {
+                        let v = br_read_u32(data, pos)
+                        let h = br_hash4(v) & 0xffff
+                        let prev_p = head[h]
+                        head[h] = pos.to(i32)
 
-                    if prev_p >= 0 {
-                        let cp = prev_p.to(uint)
-                        if pos > cp && pos - cp <= max_dist && br_read_u32(data, cp) == v {
-                            cand = cp
-                            found = true
-                            break
-                        }
-                    }
-
-                    let step = skip >> 5
-                    skip += 1
-                    pos += step
-                }
-
-                if !found : break
-
-                // Extend match backwards into pending literals
-                while pos > lit_start && cand > 0 && data[pos - 1] == data[cand - 1] {
-                    pos -= 1
-                    cand -= 1
-                }
-
-                let best_len = br_match_len(data, cand, pos, block_end)
-                let best_dist = pos - cand
-
-                let ins_len = pos - lit_start
-                total_lit_bytes += ins_len
-                each 0 .. ins_len as k {
-                    lit_freqs[data[lit_start + k].to(uint)] += 1
-                }
-
-                let ins_code, _, _ = find_ins_code(ins_len)
-                let copy_code, _, _ = find_copy_code(best_len)
-
-                let last_d = dist_rb[(dist_rb_idx - 1) & 3]
-                let can_zero = (best_dist == last_d) && (ins_code < 8) && (copy_code < 16)
-                let dcode: uint = 0
-                let dextra: uint = 0
-                let dbits: uint = 0
-
-                if !can_zero {
-                    if best_dist == last_d {
-                        dcode = 0
-                    } else if best_dist == dist_rb[(dist_rb_idx - 2) & 3] {
-                        dcode = 1
-                        dist_rb[dist_rb_idx & 3] = best_dist
-                        dist_rb_idx += 1
-                    } else if best_dist == dist_rb[(dist_rb_idx - 3) & 3] {
-                        dcode = 2
-                        dist_rb[dist_rb_idx & 3] = best_dist
-                        dist_rb_idx += 1
-                    } else if best_dist == dist_rb[(dist_rb_idx - 4) & 3] {
-                        dcode = 3
-                        dist_rb[dist_rb_idx & 3] = best_dist
-                        dist_rb_idx += 1
-                    } else {
-                        let dc, de, db = encode_distance_sym(best_dist)
-                        dcode = dc
-                        dextra = de
-                        dbits = db
-                        dist_rb[dist_rb_idx & 3] = best_dist
-                        dist_rb_idx += 1
-                    }
-                    dist_freqs[dcode] += 1
-                }
-
-                let cmd_code = combine_cmd_code(ins_code, copy_code, can_zero)
-                cmd_freqs[cmd_code] += 1
-
-                ws.cmds.append(BrCmd {
-                    lit_start: lit_start.to(u32)
-                    ins_len: ins_len.to(u32)
-                    copy_len: best_len.to(u32)
-                    cmd_code: cmd_code.to(u16)
-                    dcode: dcode.to(u16)
-                    dextra: dextra.to(u32)
-                    dbits: dbits.to(u8)
-                    dist_is_zero: can_zero
-                })
-
-                pos += best_len
-                lit_start = pos
-                if pos + 8 <= block_end && pos >= 2 {
-                    head[br_hash4(br_read_u32(data, pos - 2))] = (pos - 2).to(i32)
-                }
-            }
-        } else {
-            // Hash-chain matcher (q5..q11)
-            while pos < block_end {
-                let best_len: uint = 0
-                let best_dist: uint = 0
-
-                if pos + 4 <= block_end {
-                    let v = br_read_u32(data, pos)
-                    let h = br_hash4(v)
-                    let cur = head[h]
-                    prev[pos & BR_CHAIN_MASK] = cur
-                    head[h] = pos.to(i32)
-
-                    let max_ml = block_end - pos
-                    let chain = max_chain
-                    while cur >= 0 && chain > 0 {
-                        let cpos = cur.to(uint)
-                        if pos <= cpos : break
-                        let dist = pos - cpos
-                        if dist > max_dist : break
-
-                        if br_read_u32(data, cpos) == v {
-                            if best_len < 4 || data[cpos + best_len] == data[pos + best_len] {
-                                let mlen = br_match_len(data, cpos, pos, block_end)
-                                if mlen > best_len {
-                                    best_len = mlen
-                                    best_dist = dist
-                                    if best_len >= 128 && quality <= 7 : break
-                                    if best_len == max_ml : break
-                                }
+                        if prev_p >= 0 {
+                            let cp = prev_p.to(uint)
+                            if cp < pos && pos - cp <= max_dist && br_read_u32(data, cp) == v {
+                                cand = cp
+                                found = true
+                                break
                             }
                         }
 
-                        let next = prev[cpos & BR_CHAIN_MASK]
-                        if next >= cur : break
-                        cur = next
-                        chain -= 1
+                        let step = skip >> 5
+                        skip += 1
+                        pos += step
                     }
-                }
 
-                if best_len >= 4 {
+                    if !found : break
+                    if $unlikely(pos > fast_lim || cand >= pos) : break
+
+                    // Extend match backwards into pending literals
+                    while pos > lit_start && cand > 0 && data[pos - 1] == data[cand - 1] {
+                        pos -= 1
+                        cand -= 1
+                    }
+
+                    let best_len = br_match_len(data, cand, pos, block_end)
+                    let best_dist = pos - cand
+
+                    if $unlikely(lit_start > pos) : lit_start = pos
                     let ins_len = pos - lit_start
                     total_lit_bytes += ins_len
-                    each 0 .. ins_len as k {
-                        lit_freqs[data[lit_start + k].to(uint)] += 1
+                    if pos <= data.length {
+                        each 0 .. ins_len as k {
+                            lit_freqs[data[lit_start + k].to(uint)] += 1
+                        }
                     }
 
                     let ins_code, _, _ = find_ins_code(ins_len)
@@ -605,11 +529,118 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
                             dist_rb[dist_rb_idx & 3] = best_dist
                             dist_rb_idx += 1
                         }
-                        dist_freqs[dcode] += 1
+                        if dcode < 64 : dist_freqs[dcode] += 1
                     }
 
                     let cmd_code = combine_cmd_code(ins_code, copy_code, can_zero)
-                    cmd_freqs[cmd_code] += 1
+                    if cmd_code < 704 : cmd_freqs[cmd_code] += 1
+
+                    ws.cmds.append(BrCmd {
+                        lit_start: lit_start.to(u32)
+                        ins_len: ins_len.to(u32)
+                        copy_len: best_len.to(u32)
+                        cmd_code: cmd_code.to(u16)
+                        dcode: dcode.to(u16)
+                        dextra: dextra.to(u32)
+                        dbits: dbits.to(u8)
+                        dist_is_zero: can_zero
+                    })
+
+                    pos += best_len
+                    lit_start = pos
+                    if pos >= 2 && pos <= fast_lim {
+                        head[br_hash4(br_read_u32(data, pos - 2)) & 0xffff] = (pos - 2).to(i32)
+                    }
+                }
+            }
+        } else {
+            // Hash-chain matcher (q5..q11)
+            let prev = ws.prev.view()
+            if prev.length < BR_CHAIN_SIZE : return
+            while pos < block_end {
+                let best_len: uint = 0
+                let best_dist: uint = 0
+
+                if block_end - pos >= 4 {
+                    let v = br_read_u32(data, pos)
+                    let h = br_hash4(v) & 0xffff
+                    let cur = head[h]
+                    prev[pos & BR_CHAIN_MASK] = cur
+                    head[h] = pos.to(i32)
+
+                    let chain = max_chain
+                    while cur >= 0 && chain > 0 {
+                        let cpos = cur.to(uint)
+                        if cpos >= pos : break
+                        let dist = pos - cpos
+                        if dist > max_dist : break
+
+                        if br_read_u32(data, cpos) == v {
+                            if best_len < 4 || (best_len < block_end - pos && data[cpos + best_len] == data[pos + best_len]) {
+                                let mlen = br_match_len(data, cpos, pos, block_end)
+                                if mlen > best_len {
+                                    best_len = mlen
+                                    best_dist = dist
+                                    if best_len >= 128 && quality <= 7 : break
+                                    if best_len >= block_end - pos : break
+                                }
+                            }
+                        }
+
+                        let next = prev[cpos & BR_CHAIN_MASK]
+                        if next >= cur : break
+                        cur = next
+                        chain -= 1
+                    }
+                }
+
+                if best_len >= 4 {
+                    if $unlikely(lit_start > pos) : lit_start = pos
+                    let ins_len = pos - lit_start
+                    total_lit_bytes += ins_len
+                    if pos <= data.length {
+                        each 0 .. ins_len as k {
+                            lit_freqs[data[lit_start + k].to(uint)] += 1
+                        }
+                    }
+
+                    let ins_code, _, _ = find_ins_code(ins_len)
+                    let copy_code, _, _ = find_copy_code(best_len)
+
+                    let last_d = dist_rb[(dist_rb_idx - 1) & 3]
+                    let can_zero = (best_dist == last_d) && (ins_code < 8) && (copy_code < 16)
+                    let dcode: uint = 0
+                    let dextra: uint = 0
+                    let dbits: uint = 0
+
+                    if !can_zero {
+                        if best_dist == last_d {
+                            dcode = 0
+                        } else if best_dist == dist_rb[(dist_rb_idx - 2) & 3] {
+                            dcode = 1
+                            dist_rb[dist_rb_idx & 3] = best_dist
+                            dist_rb_idx += 1
+                        } else if best_dist == dist_rb[(dist_rb_idx - 3) & 3] {
+                            dcode = 2
+                            dist_rb[dist_rb_idx & 3] = best_dist
+                            dist_rb_idx += 1
+                        } else if best_dist == dist_rb[(dist_rb_idx - 4) & 3] {
+                            dcode = 3
+                            dist_rb[dist_rb_idx & 3] = best_dist
+                            dist_rb_idx += 1
+                        } else {
+                            let dc, de, db = encode_distance_sym(best_dist)
+                            dcode = dc
+                            dextra = de
+                            dbits = db
+                            dist_rb[dist_rb_idx & 3] = best_dist
+                            dist_rb_idx += 1
+                        }
+                        if dcode < 64 : dist_freqs[dcode] += 1
+                    }
+
+                    let cmd_code = combine_cmd_code(ins_code, copy_code, can_zero)
+                    if cmd_code < 704 : cmd_freqs[cmd_code] += 1
 
                     ws.cmds.append(BrCmd {
                         lit_start: lit_start.to(u32)
@@ -623,13 +654,16 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
                     })
 
                     let ins_cap = best_len > 16 ? 16 : best_len
-                    let k: uint = 1
-                    while k < ins_cap && pos + k + 4 <= block_end {
-                        let p = pos + k
-                        let h = br_hash4(br_read_u32(data, p))
-                        prev[p & BR_CHAIN_MASK] = head[h]
-                        head[h] = p.to(i32)
-                        k += 1
+                    if block_end >= 4 {
+                        let ilim = block_end - 4
+                        let k: uint = 1
+                        while k < ins_cap && pos <= ilim && k <= ilim - pos {
+                            let p = pos + k
+                            let h = br_hash4(br_read_u32(data, p)) & 0xffff
+                            prev[p & BR_CHAIN_MASK] = head[h]
+                            head[h] = p.to(i32)
+                            k += 1
+                        }
                     }
 
                     pos += best_len
@@ -640,7 +674,7 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
             }
         }
 
-        if lit_start < block_end {
+        if lit_start < block_end && block_end <= data.length {
             let ins_len = block_end - lit_start
             total_lit_bytes += ins_len
             each 0 .. ins_len as k {
@@ -648,7 +682,7 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
             }
             let ins_code, _, _ = find_ins_code(ins_len)
             let cmd_code = combine_cmd_code(ins_code, 0, false)
-            cmd_freqs[cmd_code] += 1
+            if cmd_code < 704 : cmd_freqs[cmd_code] += 1
             ws.cmds.append(BrCmd {
                 lit_start: lit_start.to(u32)
                 ins_len: ins_len.to(u32)
@@ -730,7 +764,7 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
             let clen = c.copy_len.to(uint)
             let cmd_code = c.cmd_code.to(uint)
 
-            if cmd_single > 1 {
+            if cmd_single > 1 && cmd_code < 704 {
                 bw.write_bits(cmd_codes[cmd_code].to(u64), cmd_lens[cmd_code].to(uint))
             }
 
@@ -745,15 +779,17 @@ fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
 
             if lit_single > 1 && ilen > 0 {
                 let ls = c.lit_start.to(uint)
-                each 0 .. ilen as k {
-                    let b = data[ls + k].to(uint)
-                    bw.write_bits(lit_codes[b].to(u64), lit_lens[b].to(uint))
+                if ls <= data.length && ilen <= data.length - ls {
+                    each 0 .. ilen as k {
+                        let b = data[ls + k].to(uint)
+                        bw.write_bits(lit_codes[b].to(u64), lit_lens[b].to(uint))
+                    }
                 }
             }
 
             if clen > 0 && !c.dist_is_zero {
                 let dc = c.dcode.to(uint)
-                if dist_single > 1 {
+                if dist_single > 1 && dc < 64 {
                     bw.write_bits(dist_codes[dc].to(u64), dist_lens[dc].to(uint))
                 }
                 if c.dbits > 0 : bw.write_bits(c.dextra.to(u64), c.dbits.to(uint))

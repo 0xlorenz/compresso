@@ -189,12 +189,15 @@ fn verify_check_buf(check_type: u8, expected: local &[u8], out: ByteBuffer, star
     if check_type == 0x00 : return
     let payload = out.view(start, len)
     if check_type == 0x01 {
+        if expected.length < 4 : throw .truncated
         let exp = read_u32_le(expected, 0)
         if compress.crc32(payload) != exp : throw .checksum
     } else if check_type == 0x04 {
+        if expected.length < 8 : throw .truncated
         let exp = read_u64_le(expected, 0)
         if crc64(payload, 0) != exp : throw .checksum
     } else if check_type == 0x0a {
+        if expected.length < 32 : throw .truncated
         let h = crypto.Sha256 {}
         h.update(payload)
         let digest: [u8 x 32] = { 0... }
@@ -287,7 +290,7 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
                 let fid, p1 = read_vli(data, bhp, bh_end) !>
                 let psize, p2 = read_vli(data, p1, bh_end) !>
                 bhp = p2
-                if psize > (bh_end - bhp).to(u64) : throw .invalid_input
+                if bhp > bh_end || psize > (bh_end - bhp).to(u64) : throw .invalid_input
 
                 if fid == 0x21 {
                     // LZMA2
@@ -315,7 +318,7 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             }
 
             // Last filter must be LZMA2
-            if filters[n_filters - 1].id != 0x21 : throw .invalid_input
+            if filters.length == 0 || filters[filters.length - 1].id != 0x21 : throw .invalid_input
 
             // Header padding bytes must all be zero
             while bhp < bh_end {
@@ -326,7 +329,7 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             ip += bh_size
 
             // Decode LZMA2 compressed data
-            let dict_size = filters[n_filters - 1].param
+            let dict_size = filters[filters.length - 1].param
             let block_out_start = out.length
             let rem_limit = limit - (out.length - out_start)
             let comp_consumed, uncomp_produced = lzma.decode_lzma2_slice(data, ip, dict_size, out, rem_limit) ! throw map_lzma_err(E)
@@ -340,7 +343,7 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             }
 
             // Apply inverse pre-filters in reverse order
-            let fi = n_filters - 1
+            let fi = filters.length - 1
             while fi > 0 {
                 fi -= 1
                 let f = filters[fi]
@@ -353,14 +356,14 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
 
             // Block padding (0..3 zero bytes to 4-byte boundary)
             let pad = (4 - (comp_consumed & 3)) & 3
-            if pad > len - ip : throw .truncated
-            each 0 .. pad as _ {
-                if data[ip] != 0 : throw .invalid_input
-                ip += 1
+            if ip > len || pad > len - ip : throw .truncated
+            each 0 .. pad as k {
+                if data[ip + k] != 0 : throw .invalid_input
             }
+            ip += pad
 
             // Block check
-            if chk_len > len - ip : throw .truncated
+            if ip > len || chk_len > len - ip : throw .truncated
             if chk_len > 0 {
                 verify_check_buf(check_type, data.view(ip, chk_len), out, block_out_start, uncomp_produced) !>
                 ip += chk_len
@@ -393,19 +396,20 @@ fn decompress_xz_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
         // Index padding to 4-byte boundary
         let idx_body = ip - idx_start
         let idx_pad = (4 - (idx_body & 3)) & 3
-        if idx_pad + 4 > len - ip : throw .truncated
-        each 0 .. idx_pad as _ {
-            if data[ip] != 0 : throw .invalid_input
-            ip += 1
+        if ip > len || idx_pad + 4 > len - ip : throw .truncated
+        each 0 .. idx_pad as k {
+            if data[ip + k] != 0 : throw .invalid_input
         }
+        ip += idx_pad
 
+        if ip > len || len - ip < 4 : throw .truncated
         let idx_crc = read_u32_le(data, ip)
         if compress.crc32(data.view(idx_start, ip - idx_start)) != idx_crc : throw .checksum
         ip += 4
         let idx_total_size = ip - idx_start
 
         // Stream Footer (12 bytes): CRC32 + backward_size + stream_flags + "YZ"
-        if len - ip < 12 : throw .truncated
+        if ip > len || len - ip < 12 : throw .truncated
         let footer_crc = read_u32_le(data, ip)
         if compress.crc32(data.view(ip + 4, 6)) != footer_crc : throw .checksum
         let back_size = (read_u32_le(data, ip + 4).to(uint) + 1) * 4

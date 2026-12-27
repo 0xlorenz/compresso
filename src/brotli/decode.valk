@@ -12,21 +12,25 @@ local struct BrBitReader {
 }
 
 fn br_refill(br: local mut &BrBitReader, need: uint) !Error {
-    if $likely(br.*.pos + 8 <= br.*.data.length) {
-        let w = $bitcast[u32x2]($load[u8x8](br.*.data, br.*.pos))
+    let d = br.*.data
+    let p = br.*.pos
+    if $likely(p <= d.length && d.length - p >= 8) {
+        let w = $bitcast[u32x2]($load[u8x8](d, p))
         let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
         let bytes = (63 - br.*.nbits) >> 3
         let add_bits = bytes << 3
         let vmask = (1.to(u64) << add_bits.to(u64)) - 1
         br.*.bits = br.*.bits | ((v64 & vmask) << br.*.nbits.to(u64))
-        br.*.pos += bytes
+        br.*.pos = p + bytes
         br.*.nbits += add_bits
         if br.*.nbits >= need : return
+        p = br.*.pos
     }
     while br.*.nbits < need {
-        if br.*.pos >= br.*.data.length : throw .truncated
-        br.*.bits = br.*.bits | (br.*.data[br.*.pos].to(u64) << br.*.nbits.to(u64))
-        br.*.pos += 1
+        if p >= d.length : throw .truncated
+        br.*.bits = br.*.bits | (d[p].to(u64) << br.*.nbits.to(u64))
+        p += 1
+        br.*.pos = p
         br.*.nbits += 8
     }
 }
@@ -53,19 +57,22 @@ fn br_decode_sym(br: local mut &BrBitReader, tree: BrHuffTree) uint !Error $inli
     if $unlikely(tree.single) : return tree.single_sym.to(uint)
 
     if $unlikely(br.*.nbits < BR_FAST_BITS) {
-        if $likely(br.*.pos + 8 <= br.*.data.length) {
-            let w = $bitcast[u32x2]($load[u8x8](br.*.data, br.*.pos))
+        let d = br.*.data
+        let p = br.*.pos
+        if $likely(p <= d.length && d.length - p >= 8) {
+            let w = $bitcast[u32x2]($load[u8x8](d, p))
             let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
             let bytes = (63 - br.*.nbits) >> 3
             let add_bits = bytes << 3
             let vmask = (1.to(u64) << add_bits.to(u64)) - 1
             br.*.bits = br.*.bits | ((v64 & vmask) << br.*.nbits.to(u64))
-            br.*.pos += bytes
+            br.*.pos = p + bytes
             br.*.nbits += add_bits
         } else {
-            while br.*.nbits < BR_FAST_BITS && br.*.pos < br.*.data.length {
-                br.*.bits = br.*.bits | (br.*.data[br.*.pos].to(u64) << br.*.nbits.to(u64))
-                br.*.pos += 1
+            while br.*.nbits < BR_FAST_BITS && p < d.length {
+                br.*.bits = br.*.bits | (d[p].to(u64) << br.*.nbits.to(u64))
+                p += 1
+                br.*.pos = p
                 br.*.nbits += 8
             }
         }
@@ -88,12 +95,17 @@ fn br_decode_sym_slow(br: local mut &BrBitReader, tree: BrHuffTree) uint !Error 
     let code: int = 0
     let first: int = 0
     let index: uint = 0
-    each 1 .. tree.max_len as len {
+    let max_l = tree.max_len
+    if max_l > BR_MAX_HUFF_BITS : max_l = BR_MAX_HUFF_BITS
+    let syms_v = tree.symbols.view()
+    each 1 .. max_l as len {
         let bit = br_read_bits(br, 1) !>
         code = (code << 1) | bit.to(int)
         let count = tree.counts[len].to(int)
         if code - count < first {
-            return tree.symbols[index + (code - first).to(uint)].to(uint)
+            let si = index + (code - first).to(uint)
+            if si >= syms_v.length : throw .invalid_input
+            return syms_v[si].to(uint)
         }
         index += count.to(uint)
         first = (first + count) << 1
@@ -102,14 +114,15 @@ fn br_decode_sym_slow(br: local mut &BrBitReader, tree: BrHuffTree) uint !Error 
 }
 
 fn br_copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, copy_len: uint) $inline {
-    let mstart = op - offset
     let dlen = dst.length
+    if $unlikely(offset == 0 || offset > op || op > dlen || copy_len > dlen - op) : return
+    let mstart = op - offset
     if $likely(offset >= 16) {
-        if $likely(copy_len <= 16 && op + 16 <= dlen) {
+        if $likely(copy_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
             return
         }
-        if $likely(copy_len <= 32 && op + 32 <= dlen) {
+        if $likely(copy_len <= 32 && dlen - op >= 32) {
             $store(dst, op, $load[u8x16](dst, mstart))
             $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
             return
@@ -183,6 +196,7 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
     let hskip = br_read_bits(br, 2) !>
     if hskip == 1 {
         let nsym = (br_read_bits(br, 2) !>) + 1
+        if nsym > 4 : throw .invalid_input
         let abits = alphabet_bits(alphabet_size)
         let syms: [u16 x 4] = { 0... }
         each 0 .. nsym as i {
@@ -201,29 +215,37 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
 
         let lens = Array[u8].new(alphabet_size)
         each 0 .. alphabet_size as _ { lens.append(0) }
+        let lens_v = lens.view()
+        let s0 = syms[0].to(uint)
+        let s1 = syms[1].to(uint)
+        let s2 = syms[2].to(uint)
+        let s3 = syms[3].to(uint)
+        if s0 >= lens_v.length || s1 >= lens_v.length : throw .invalid_input
 
         if nsym == 2 {
-            lens[syms[0].to(uint)] = 1
-            lens[syms[1].to(uint)] = 1
+            lens_v[s0] = 1
+            lens_v[s1] = 1
         } else if nsym == 3 {
-            lens[syms[0].to(uint)] = 1
-            lens[syms[1].to(uint)] = 2
-            lens[syms[2].to(uint)] = 2
+            if s2 >= lens_v.length : throw .invalid_input
+            lens_v[s0] = 1
+            lens_v[s1] = 2
+            lens_v[s2] = 2
         } else {
+            if s2 >= lens_v.length || s3 >= lens_v.length : throw .invalid_input
             let tree_select = br_read_bits(br, 1) !>
             if tree_select == 0 {
-                lens[syms[0].to(uint)] = 2
-                lens[syms[1].to(uint)] = 2
-                lens[syms[2].to(uint)] = 2
-                lens[syms[3].to(uint)] = 2
+                lens_v[s0] = 2
+                lens_v[s1] = 2
+                lens_v[s2] = 2
+                lens_v[s3] = 2
             } else {
-                lens[syms[0].to(uint)] = 1
-                lens[syms[1].to(uint)] = 2
-                lens[syms[2].to(uint)] = 3
-                lens[syms[3].to(uint)] = 3
+                lens_v[s0] = 1
+                lens_v[s1] = 2
+                lens_v[s2] = 3
+                lens_v[s3] = 3
             }
         }
-        tree.build(lens) !>
+        tree.build(lens_v) !>
         return
     }
 
@@ -236,7 +258,7 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
     while i < 18 && space > 0 {
         let sym = br_cl_order[i].to(uint)
         let v = decode_cl_code_len(br) !>
-        cl_lens[sym] = v
+        if sym < 18 : cl_lens[sym] = v
         if v != 0 {
             space -= 32 >> v.to(int)
             num_codes += 1
@@ -256,6 +278,8 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
 
     let lens = Array[u8].new(alphabet_size)
     each 0 .. alphabet_size as _ { lens.append(0) }
+    let lens_v = lens.view()
+    if lens_v.length < alphabet_size : throw .invalid_input
 
     let sym: uint = 0
     let prev_len: u8 = 8
@@ -267,7 +291,7 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
         let code = br_decode_sym(br, cl_tree) !>
         if code < 16 {
             repeat = 0
-            lens[sym] = code.to(u8)
+            lens_v[sym] = code.to(u8)
             sym += 1
             if code != 0 {
                 prev_len = code.to(u8)
@@ -286,21 +310,21 @@ fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuf
             }
             repeat += (br_read_bits(br, extra_bits) !>) + 3
             let delta = repeat - old_repeat
-            if sym + delta > alphabet_size : throw .invalid_input
+            if delta > alphabet_size - sym : throw .invalid_input
             if repeat_code_len != 0 {
                 let dec = (32768 >> repeat_code_len.to(int)) * delta.to(int)
                 if dec > rem_space : throw .invalid_input
                 rem_space -= dec
             }
-            each 0 .. delta as _ {
-                lens[sym] = repeat_code_len
-                sym += 1
+            each 0 .. delta as j {
+                lens_v[sym + j] = repeat_code_len
             }
+            sym += delta
         }
     }
 
     if rem_space != 0 : throw .invalid_input
-    tree.build(lens) !>
+    tree.build(lens_v) !>
 }
 
 fn decode_context_map(br: local mut &BrBitReader, map_size: uint, ntrees: uint) Array[u8] !Error {
@@ -315,21 +339,23 @@ fn decode_context_map(br: local mut &BrBitReader, map_size: uint, ntrees: uint) 
     let tree = BrHuffTree {}
     read_prefix_code(br, ntrees + max_run_bits, tree) !>
 
+    let cmap_v = cmap.view()
+    if cmap_v.length < map_size : throw .invalid_input
     let i: uint = 0
     while i < map_size {
         let sym = br_decode_sym(br, tree) !>
         if sym == 0 {
-            cmap[i] = 0
+            cmap_v[i] = 0
             i += 1
         } else if sym <= max_run_bits {
             let run = (1.to(uint) << sym) + (br_read_bits(br, sym) !>)
-            if i + run > map_size : throw .invalid_input
-            each 0 .. run as _ {
-                cmap[i] = 0
-                i += 1
+            if run > map_size - i : throw .invalid_input
+            each 0 .. run as j {
+                cmap_v[i + j] = 0
             }
+            i += run
         } else {
-            cmap[i] = (sym - max_run_bits).to(u8)
+            cmap_v[i] = (sym - max_run_bits).to(u8)
             i += 1
         }
     }
@@ -339,9 +365,9 @@ fn decode_context_map(br: local mut &BrBitReader, map_size: uint, ntrees: uint) 
         let mtf: [u8 x 256] = { 0... }
         each 0 .. 256 as k { mtf[k] = k.to(u8) }
         each 0 .. map_size as idx {
-            let pos = cmap[idx].to(uint)
+            let pos = cmap_v[idx].to(uint)
             let val = mtf[pos]
-            cmap[idx] = val
+            cmap_v[idx] = val
             let k = pos
             while k > 0 {
                 mtf[k] = mtf[k - 1]
@@ -419,7 +445,7 @@ fn apply_dict_word_slice(dst: local mut &[u8], op: uint, word_len: uint, word_id
     }
 
     let total = prefix.bytes + rem_len + suffix.bytes
-    if total > meta_end - op : throw .invalid_input
+    if op > meta_end || total > meta_end - op || op > dst.length || total > dst.length - op : throw .invalid_input
 
     let p = op
     if prefix.bytes > 0 {
@@ -427,9 +453,12 @@ fn apply_dict_word_slice(dst: local mut &[u8], op: uint, word_len: uint, word_id
         p += prefix.bytes
     }
     if rem_len > 0 {
+        if rem_len > 24 || off > 122784 || omit_first > 122784 - off : throw .invalid_input
+        let base = off + omit_first
+        if rem_len > 122784 - base : throw .invalid_input
         let tmp: [u8 x 24] = { 0... }
         each 0 .. rem_len as i {
-            tmp[i] = br_dict_data[off + omit_first + i]
+            tmp[i] = br_dict_data[base + i]
         }
         if kind == 10 {
             to_upper_case(tmp, 0, rem_len)
@@ -440,10 +469,12 @@ fn apply_dict_word_slice(dst: local mut &[u8], op: uint, word_len: uint, word_id
             }
         }
         let tmp_s: local &[u8] = tmp
+        if p > dst.length || rem_len > dst.length - p : throw .invalid_input
         mem.copy(tmp_s.view(0, rem_len), dst.view(p, rem_len))
         p += rem_len
     }
     if suffix.bytes > 0 {
+        if p > dst.length || suffix.bytes > dst.length - p : throw .invalid_input
         mem.copy(suffix, dst.view(p, suffix.bytes))
         p += suffix.bytes
     }
@@ -507,7 +538,7 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                 rem -= 1
             }
             if rem > 0 {
-                if rem > data.length - br.pos : throw .truncated
+                if br.pos > data.length || rem > data.length - br.pos : throw .truncated
                 out.write(data.view(br.pos, rem))
                 br.pos += rem
             }
@@ -566,13 +597,22 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         let meta_end = op + mlen
         out.resize(meta_end + 32)
         let dst = out.view(0, meta_end + 32)
+        if meta_end > dst.length || out_start > op : throw .invalid_input
+
+        let lit_trees_v = lit_trees.view()
+        let cmd_trees_v = cmd_trees.view()
+        let dist_trees_v = dist_trees.view()
+        let ctx_modes_v = ctx_modes.view()
+        let cmap_l_v = cmap_l.view()
+        let cmap_d_v = cmap_d.view()
+        if lit_trees_v.length == 0 || cmd_trees_v.length == 0 || dist_trees_v.length == 0 : throw .invalid_input
 
         let simple_lit = (nbltypes_l == 1) && (ntrees_l == 1)
         let simple_cmd = (nbltypes_i == 1)
         let simple_dist = (nbltypes_d == 1) && (ntrees_d == 1)
-        let lit_tree0 = lit_trees[0]
-        let cmd_tree0 = cmd_trees[0]
-        let dist_tree0 = dist_trees[0]
+        let lit_tree0 = lit_trees_v[0]
+        let cmd_tree0 = cmd_trees_v[0]
+        let dist_tree0 = dist_trees_v[0]
 
         while op < meta_end {
             let cmd: uint = 0
@@ -583,13 +623,17 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                     switch_block(&br, &sw_i) ! { out.truncate(op); throw E }
                 }
                 sw_i.remaining -= 1
-                cmd = br_decode_sym(&br, cmd_trees[sw_i.cur_type]) ! { out.truncate(op); throw E }
+                let ci = sw_i.cur_type
+                if $unlikely(ci >= cmd_trees_v.length) { out.truncate(op); throw .invalid_input }
+                cmd = br_decode_sym(&br, cmd_trees_v[ci]) ! { out.truncate(op); throw E }
             }
 
+            if $unlikely(cmd >= 704) { out.truncate(op); throw .invalid_input }
             let range_idx = cmd >> 6
             let dist_is_zero = range_idx < 2
             let ins_code = br_cmd_ins_off[range_idx].to(uint) + ((cmd >> 3) & 7)
             let copy_code = br_cmd_copy_off[range_idx].to(uint) + (cmd & 7)
+            if $unlikely(ins_code >= 24 || copy_code >= 24) { out.truncate(op); throw .invalid_input }
 
             let ins_extra = br_ins_extra[ins_code].to(uint)
             let ins_len = br_ins_base[ins_code].to(uint) + (ins_extra > 0 ? (br_read_bits(&br, ins_extra) ! { out.truncate(op); throw E }) : 0)
@@ -600,27 +644,32 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
             if $unlikely(ins_len > meta_end - op) { out.truncate(op); throw .invalid_input }
 
             if $likely(simple_lit) {
-                each 0 .. ins_len as _ {
-                    let lit = br_decode_sym(&br, lit_tree0) ! { out.truncate(op); throw E }
-                    dst[op] = lit.to(u8)
-                    op += 1
+                each 0 .. ins_len as k {
+                    let lit = br_decode_sym(&br, lit_tree0) ! { out.truncate(op + k); throw E }
+                    dst[op + k] = lit.to(u8)
                 }
+                op += ins_len
             } else {
-                each 0 .. ins_len as _ {
+                each 0 .. ins_len as k {
+                    let cur_op = op + k
                     if $unlikely(sw_l.remaining == 0) {
-                        switch_block(&br, &sw_l) ! { out.truncate(op); throw E }
+                        switch_block(&br, &sw_l) ! { out.truncate(cur_op); throw E }
                     }
                     sw_l.remaining -= 1
 
-                    let written_total = op - out_start
-                    let p1: u8 = written_total >= 1 ? dst[op - 1] : 0
-                    let p2: u8 = written_total >= 2 ? dst[op - 2] : 0
-                    let ctx = literal_context(ctx_modes[sw_l.cur_type], p1, p2)
-                    let ltree_idx = cmap_l[sw_l.cur_type * 64 + ctx].to(uint)
-                    let lit = br_decode_sym(&br, lit_trees[ltree_idx]) ! { out.truncate(op); throw E }
-                    dst[op] = lit.to(u8)
-                    op += 1
+                    let p1: u8 = cur_op > out_start && cur_op >= 1 && cur_op <= dst.length ? dst[cur_op - 1] : 0
+                    let p2: u8 = cur_op >= out_start + 2 && cur_op >= 2 && cur_op <= dst.length ? dst[cur_op - 2] : 0
+                    let ct = sw_l.cur_type
+                    if $unlikely(ct >= ctx_modes_v.length) { out.truncate(cur_op); throw .invalid_input }
+                    let ctx = literal_context(ctx_modes_v[ct], p1, p2)
+                    let cm_idx = ct * 64 + ctx
+                    if $unlikely(cm_idx >= cmap_l_v.length) { out.truncate(cur_op); throw .invalid_input }
+                    let ltree_idx = cmap_l_v[cm_idx].to(uint)
+                    if $unlikely(ltree_idx >= lit_trees_v.length) { out.truncate(cur_op); throw .invalid_input }
+                    let lit = br_decode_sym(&br, lit_trees_v[ltree_idx]) ! { out.truncate(cur_op); throw E }
+                    dst[cur_op] = lit.to(u8)
                 }
+                op += ins_len
             }
 
             if $unlikely(op >= meta_end) : break
@@ -641,8 +690,11 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                     }
                     sw_d.remaining -= 1
                     let dctx: uint = copy_len >= 5 ? 3 : (copy_len - 2)
-                    let dtree_idx = cmap_d[sw_d.cur_type * 4 + dctx].to(uint)
-                    dcode = br_decode_sym(&br, dist_trees[dtree_idx]) ! { out.truncate(op); throw E }
+                    let dcm_idx = sw_d.cur_type * 4 + dctx
+                    if $unlikely(dcm_idx >= cmap_d_v.length) { out.truncate(op); throw .invalid_input }
+                    let dtree_idx = cmap_d_v[dcm_idx].to(uint)
+                    if $unlikely(dtree_idx >= dist_trees_v.length) { out.truncate(op); throw .invalid_input }
+                    dcode = br_decode_sym(&br, dist_trees_v[dtree_idx]) ! { out.truncate(op); throw E }
                 }
 
                 if dcode < 16 {
@@ -666,6 +718,7 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                 }
             }
 
+            if $unlikely(op < out_start) { out.truncate(op); throw .invalid_input }
             let written_total = op - out_start
             let max_backward = written_total < window_size ? written_total : window_size
 

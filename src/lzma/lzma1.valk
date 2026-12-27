@@ -6,14 +6,15 @@ use valk.mem
 value LZMA_MAX_DICT_ALLOC (64 * 1024 * 1024)
 
 fn lzma_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, match_len: uint) $inline {
-    let mstart = op - dist
     let dlen = dst.length
+    if $unlikely(dist == 0 || dist > op || op > dlen || match_len > dlen - op) : return
+    let mstart = op - dist
     if $likely(dist >= 16) {
-        if $likely(match_len <= 16 && op + 16 <= dlen) {
+        if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
             return
         }
-        if $likely(match_len <= 32 && op + 32 <= dlen) {
+        if $likely(match_len <= 32 && dlen - op >= 32) {
             $store(dst, op, $load[u8x16](dst, mstart))
             $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
             return
@@ -55,6 +56,7 @@ fn lzma_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, match_len: u
 }
 
 fn lzma_match_len_simd(data: local &[u8], a: uint, b: uint, max_ml: uint, start: uint) uint $inline {
+    if $unlikely(a > b || b > data.length || max_ml > data.length - b || start > max_ml) : return max_ml
     let m = start
     while m + 16 <= max_ml {
         let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
@@ -102,6 +104,7 @@ fn decode_lzma1_core(
     if out.size < init_end : out.ensure_capacity(init_end)
     out.resize(out.size)
     let dst = out.view(0, out.length)
+    let lit_probs = st.lit_probs.view()
 
     while true {
         let produced = op - chunk_start
@@ -111,7 +114,9 @@ fn decode_lzma1_core(
 
         let total_dict_pos = op - dict_origin
         let pos_state = total_dict_pos & st.pb_mask
-        let state_pos_idx = (st.state << 4) + pos_state
+        let state = st.state
+        if $unlikely(state >= 12 || pos_state >= 16) { out.truncate(op); throw .invalid_input }
+        let state_pos_idx = (state << 4) + pos_state
 
         if (rd_bit(&rd, st.is_match, state_pos_idx) ! { out.truncate(op); throw E }) == 0 {
             if $unlikely(op >= limit) { out.truncate(op); throw .too_large }
@@ -119,55 +124,61 @@ fn decode_lzma1_core(
                 out.resize(dst.length * 2 + 64)
                 dst = out.view(0, out.length)
             }
-            let prev_byte: u8 = total_dict_pos > 0 ? dst[op - 1] : 0
+            if $unlikely(op >= dst.length) { out.truncate(op); throw .too_large }
+            let prev_byte: u8 = total_dict_pos > 0 && op >= 1 ? dst[op - 1] : 0
             let base = st.lit_base(total_dict_pos, prev_byte)
             let sym: uint = 1
 
-            if st.state >= 7 {
+            if state >= 7 {
                 let dist = st.rep0.to(uint) + 1
-                if $unlikely(dist > total_dict_pos) { out.truncate(op); throw .invalid_input }
+                if $unlikely(dist > total_dict_pos || dist > op) { out.truncate(op); throw .invalid_input }
                 let match_byte = dst[op - dist].to(uint)
                 while sym < 0x100 {
                     let match_bit = (match_byte >> 7) & 1
                     match_byte = match_byte << 1
-                    let bit = rd_bit_arr(&rd, st.lit_probs, base + ((1 + match_bit) << 8) + sym) ! { out.truncate(op); throw E }
+                    let lidx = base + ((1 + match_bit) << 8) + sym
+                    if $unlikely(lidx >= lit_probs.length) { out.truncate(op); throw .invalid_input }
+                    let bit = rd_bit(&rd, lit_probs, lidx) ! { out.truncate(op); throw E }
                     sym = (sym << 1) | bit
                     if match_bit != bit : break
                 }
             }
 
             while sym < 0x100 {
-                let bit = rd_bit_arr(&rd, st.lit_probs, base + sym) ! { out.truncate(op); throw E }
+                let lidx = base + sym
+                if $unlikely(lidx >= lit_probs.length) { out.truncate(op); throw .invalid_input }
+                let bit = rd_bit(&rd, lit_probs, lidx) ! { out.truncate(op); throw E }
                 sym = (sym << 1) | bit
             }
 
             dst[op] = (sym - 0x100).to(u8)
             op += 1
-            st.state = state_update_char(st.state)
+            st.state = state_update_char(state)
         } else {
             let match_len: uint = 0
 
-            if (rd_bit(&rd, st.is_rep, st.state) ! { out.truncate(op); throw E }) == 1 {
-                if (rd_bit(&rd, st.is_rep_g0, st.state) ! { out.truncate(op); throw E }) == 0 {
+            if (rd_bit(&rd, st.is_rep, state) ! { out.truncate(op); throw E }) == 1 {
+                if (rd_bit(&rd, st.is_rep_g0, state) ! { out.truncate(op); throw E }) == 0 {
                     if (rd_bit(&rd, st.is_rep0_long, state_pos_idx) ! { out.truncate(op); throw E }) == 0 {
                         let dist = st.rep0.to(uint) + 1
-                        if $unlikely(dist > total_dict_pos) { out.truncate(op); throw .invalid_input }
+                        if $unlikely(dist > total_dict_pos || dist > op) { out.truncate(op); throw .invalid_input }
                         if $unlikely(op >= limit) { out.truncate(op); throw .too_large }
                         if $unlikely(op + 32 > dst.length) {
                             out.resize(dst.length * 2 + 64)
                             dst = out.view(0, out.length)
                         }
+                        if $unlikely(op >= dst.length) { out.truncate(op); throw .too_large }
                         dst[op] = dst[op - dist]
                         op += 1
-                        st.state = state_update_short_rep(st.state)
+                        st.state = state_update_short_rep(state)
                         continue
                     }
                 } else {
                     let dist_val: u32 = 0
-                    if (rd_bit(&rd, st.is_rep_g1, st.state) ! { out.truncate(op); throw E }) == 0 {
+                    if (rd_bit(&rd, st.is_rep_g1, state) ! { out.truncate(op); throw E }) == 0 {
                         dist_val = st.rep1
                     } else {
-                        if (rd_bit(&rd, st.is_rep_g2, st.state) ! { out.truncate(op); throw E }) == 0 {
+                        if (rd_bit(&rd, st.is_rep_g2, state) ! { out.truncate(op); throw E }) == 0 {
                             dist_val = st.rep2
                         } else {
                             dist_val = st.rep3
@@ -179,13 +190,13 @@ fn decode_lzma1_core(
                     st.rep0 = dist_val
                 }
                 match_len = LZMA_MATCH_MIN_LEN + (st.rep_len_coder.decode(&rd, pos_state) ! { out.truncate(op); throw E })
-                st.state = state_update_rep(st.state)
+                st.state = state_update_rep(state)
             } else {
                 st.rep3 = st.rep2
                 st.rep2 = st.rep1
                 st.rep1 = st.rep0
                 match_len = LZMA_MATCH_MIN_LEN + (st.len_coder.decode(&rd, pos_state) ! { out.truncate(op); throw E })
-                st.state = state_update_match(st.state)
+                st.state = state_update_match(state)
 
                 let pstate = len_to_pos_state(match_len)
                 let slot = rd_bit_tree(&rd, st.pos_slot, pstate << 6, 6) ! { out.truncate(op); throw E }
@@ -259,7 +270,8 @@ class LzmaEncWorkspace {
             this.head.reserve(LZMA_HASH_SIZE)
             each 0 .. LZMA_HASH_SIZE as _ { this.head.append(-1) }
         } else {
-            each 0 .. LZMA_HASH_SIZE as i { this.head[i] = -1 }
+            let hv = this.head.view()
+            each 0 .. hv.length as i { hv[i] = -1 }
         }
 
         // Power-of-two chain window capped at 1 MiB for fast O(1) masking
@@ -300,14 +312,16 @@ fn lzma_hash3(data: local &[u8], pos: uint) uint $inline {
     return ((v * 2654435761) >> (32 - LZMA_HASH_BITS)).to(uint)
 }
 
-fn encode_literal(st: LzmaState, rc: RangeEncoder, data: local &[u8], pos: uint, dict_base: uint) {
+fn encode_literal(st: LzmaState, lit_probs: local mut &[u16], rc: RangeEncoder, data: local &[u8], pos: uint, dict_base: uint) {
+    if $unlikely(pos >= data.length || dict_base > pos) : return
     let rel_pos = pos - dict_base
-    let prev_byte: u8 = rel_pos > 0 ? data[pos - 1] : 0
+    let prev_byte: u8 = rel_pos > 0 && pos >= 1 ? data[pos - 1] : 0
     let base = st.lit_base(rel_pos, prev_byte)
     let byte_val = data[pos].to(uint)
 
     if st.state >= 7 {
         let dist = st.rep0.to(uint) + 1
+        if $unlikely(dist > pos) : return
         let match_byte = data[pos - dist].to(uint)
         let sym: uint = 1
         let matched = true
@@ -317,10 +331,12 @@ fn encode_literal(st: LzmaState, rc: RangeEncoder, data: local &[u8], pos: uint,
             let bit = (byte_val >> i) & 1
             if matched {
                 let mbit = (match_byte >> i) & 1
-                rc.encode_bit_arr(st.lit_probs, base + ((1 + mbit) << 8) + sym, bit)
+                let lidx = base + ((1 + mbit) << 8) + sym
+                if $likely(lidx < lit_probs.length) : rc.encode_bit(lit_probs, lidx, bit)
                 if mbit != bit : matched = false
             } else {
-                rc.encode_bit_arr(st.lit_probs, base + sym, bit)
+                let lidx = base + sym
+                if $likely(lidx < lit_probs.length) : rc.encode_bit(lit_probs, lidx, bit)
             }
             sym = (sym << 1) | bit
         }
@@ -330,7 +346,8 @@ fn encode_literal(st: LzmaState, rc: RangeEncoder, data: local &[u8], pos: uint,
         while i > 0 {
             i -= 1
             let bit = (byte_val >> i) & 1
-            rc.encode_bit_arr(st.lit_probs, base + sym, bit)
+            let lidx = base + sym
+            if $likely(lidx < lit_probs.length) : rc.encode_bit(lit_probs, lidx, bit)
             sym = (sym << 1) | bit
         }
     }
@@ -373,20 +390,27 @@ fn encode_lzma1_core(
     let rc = RangeEncoder { out: out }
     rc.reset(out)
 
+    if chunk_end > data.length || chunk_start > chunk_end || dict_base > chunk_start : return
     let max_chain: uint = level == 0 ? 0 : (level == 1 ? 4 : (level == 2 ? 8 : (level == 3 ? 16 : (level == 4 ? 32 : (level == 5 ? 64 : 128)))))
     let nice_len: uint = level <= 2 ? 32 : (level <= 4 ? 64 : 128)
     let eff_dict = dict_size < 4096 ? 4096 : dict_size
     if reset_chains {
         ws.prepare_chains(eff_dict)
     }
+    let head = ws.head.view()
+    let prev = ws.prev.view()
+    let lit_probs = st.lit_probs.view()
     let mask = ws.prev_mask
+    if head.length < LZMA_HASH_SIZE || prev.length == 0 || mask >= prev.length : return
     let max_search_dist = eff_dict < (mask + 1) ? eff_dict : (mask + 1)
 
     let pos = chunk_start
     while pos < chunk_end {
-        let rel_pos = pos - dict_base
+        let rel_pos = pos >= dict_base ? (pos - dict_base) : 0
         let pos_state = rel_pos & st.pb_mask
-        let state_pos_idx = (st.state << 4) + pos_state
+        let state = st.state
+        if $unlikely(state >= 12 || pos_state >= 16) : return
+        let state_pos_idx = (state << 4) + pos_state
         let avail = chunk_end - pos
         let max_ml = avail < LZMA_MATCH_MAX_LEN ? avail : LZMA_MATCH_MAX_LEN
 
@@ -397,7 +421,7 @@ fn encode_lzma1_core(
             let reps: [u32 x 4] = { st.rep0, st.rep1, st.rep2, st.rep3 }
             each 0 .. 4 as ri {
                 let d = reps[ri].to(uint) + 1
-                if d <= rel_pos && d <= eff_dict {
+                if d <= rel_pos && d <= pos && d <= eff_dict {
                     let src = pos - d
                     if data[src] == data[pos] {
                         let mlen = lzma_match_len_simd(data, src, pos, max_ml, 1)
@@ -413,31 +437,31 @@ fn encode_lzma1_core(
         // Insert current position into hash chain and find best normal match
         let best_len: uint = 0
         let best_dist: uint = 0
-        if max_chain > 0 && pos + 3 <= chunk_end {
-            let h = lzma_hash3(data, pos)
-            let cur = ws.head[h]
-            ws.prev[pos & mask] = cur
-            ws.head[h] = pos.to(i32)
+        if max_chain > 0 && avail >= 3 {
+            let h = lzma_hash3(data, pos) & (LZMA_HASH_SIZE - 1)
+            let cur = head[h]
+            prev[pos & mask] = cur
+            head[h] = pos.to(i32)
 
             if best_rep_len < nice_len {
                 let chain = max_chain
                 while cur >= 0 && chain > 0 {
                     let cpos = cur.to(uint)
-                    if cpos < dict_base || pos <= cpos : break
+                    if cpos < dict_base || cpos >= pos : break
                     let dist = pos - cpos
                     if dist > max_search_dist : break
 
                     if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1] && data[cpos + 2] == data[pos + 2] {
-                        if best_len < 3 || data[cpos + best_len] == data[pos + best_len] {
+                        if best_len < 3 || (best_len < max_ml && data[cpos + best_len] == data[pos + best_len]) {
                             let mlen = lzma_match_len_simd(data, cpos, pos, max_ml, 3)
                             if mlen > best_len {
                                 best_len = mlen
                                 best_dist = dist
-                                if best_len >= nice_len || best_len == max_ml : break
+                                if best_len >= nice_len || best_len >= max_ml : break
                             }
                         }
                     }
-                    let next = ws.prev[cpos & mask]
+                    let next = prev[cpos & mask]
                     if next >= cur : break
                     cur = next
                     chain -= 1
@@ -449,27 +473,27 @@ fn encode_lzma1_core(
         if best_rep_len >= 2 && best_rep_len + 1 >= best_len {
             // Emit rep match
             rc.encode_bit(st.is_match, state_pos_idx, 1)
-            rc.encode_bit(st.is_rep, st.state, 1)
+            rc.encode_bit(st.is_rep, state, 1)
             if best_rep_idx == 0 {
-                rc.encode_bit(st.is_rep_g0, st.state, 0)
+                rc.encode_bit(st.is_rep_g0, state, 0)
                 rc.encode_bit(st.is_rep0_long, state_pos_idx, 1)
             } else {
-                rc.encode_bit(st.is_rep_g0, st.state, 1)
+                rc.encode_bit(st.is_rep_g0, state, 1)
                 if best_rep_idx == 1 {
-                    rc.encode_bit(st.is_rep_g1, st.state, 0)
+                    rc.encode_bit(st.is_rep_g1, state, 0)
                     let tmp = st.rep1
                     st.rep1 = st.rep0
                     st.rep0 = tmp
                 } else {
-                    rc.encode_bit(st.is_rep_g1, st.state, 1)
+                    rc.encode_bit(st.is_rep_g1, state, 1)
                     if best_rep_idx == 2 {
-                        rc.encode_bit(st.is_rep_g2, st.state, 0)
+                        rc.encode_bit(st.is_rep_g2, state, 0)
                         let tmp = st.rep2
                         st.rep2 = st.rep1
                         st.rep1 = st.rep0
                         st.rep0 = tmp
                     } else {
-                        rc.encode_bit(st.is_rep_g2, st.state, 1)
+                        rc.encode_bit(st.is_rep_g2, state, 1)
                         let tmp = st.rep3
                         st.rep3 = st.rep2
                         st.rep2 = st.rep1
@@ -479,23 +503,26 @@ fn encode_lzma1_core(
                 }
             }
             st.rep_len_coder.encode(rc, pos_state, best_rep_len - LZMA_MATCH_MIN_LEN)
-            st.state = state_update_rep(st.state)
+            st.state = state_update_rep(state)
 
             // Update hash chain for skipped bytes (capped for speed)
             let ins = best_rep_len > 32 ? 32 : best_rep_len
-            let k: uint = 1
-            while k < ins && pos + k + 3 <= chunk_end {
-                let p = pos + k
-                let h = lzma_hash3(data, p)
-                ws.prev[p & mask] = ws.head[h]
-                ws.head[h] = p.to(i32)
-                k += 1
+            if chunk_end >= 3 {
+                let ilim = chunk_end - 3
+                let k: uint = 1
+                while k < ins && pos <= ilim && k <= ilim - pos {
+                    let p = pos + k
+                    let h = lzma_hash3(data, p) & (LZMA_HASH_SIZE - 1)
+                    prev[p & mask] = head[h]
+                    head[h] = p.to(i32)
+                    k += 1
+                }
             }
             pos += best_rep_len
         } else if best_len >= 3 {
             // Emit normal match
             rc.encode_bit(st.is_match, state_pos_idx, 1)
-            rc.encode_bit(st.is_rep, st.state, 0)
+            rc.encode_bit(st.is_rep, state, 0)
             st.len_coder.encode(rc, pos_state, best_len - LZMA_MATCH_MIN_LEN)
             let d = (best_dist - 1).to(u32)
             encode_dist(st, rc, d, best_len)
@@ -503,42 +530,48 @@ fn encode_lzma1_core(
             st.rep2 = st.rep1
             st.rep1 = st.rep0
             st.rep0 = d
-            st.state = state_update_match(st.state)
+            st.state = state_update_match(state)
 
             let ins = best_len > 32 ? 32 : best_len
-            let k: uint = 1
-            while k < ins && pos + k + 3 <= chunk_end {
-                let p = pos + k
-                let h = lzma_hash3(data, p)
-                ws.prev[p & mask] = ws.head[h]
-                ws.head[h] = p.to(i32)
-                k += 1
+            if chunk_end >= 3 {
+                let ilim = chunk_end - 3
+                let k: uint = 1
+                while k < ins && pos <= ilim && k <= ilim - pos {
+                    let p = pos + k
+                    let h = lzma_hash3(data, p) & (LZMA_HASH_SIZE - 1)
+                    prev[p & mask] = head[h]
+                    head[h] = p.to(i32)
+                    k += 1
+                }
             }
             pos += best_len
         } else if best_rep_idx == 0 && best_rep_len == 1 {
             // ShortRep (1 byte at rep0)
             rc.encode_bit(st.is_match, state_pos_idx, 1)
-            rc.encode_bit(st.is_rep, st.state, 1)
-            rc.encode_bit(st.is_rep_g0, st.state, 0)
+            rc.encode_bit(st.is_rep, state, 1)
+            rc.encode_bit(st.is_rep_g0, state, 0)
             rc.encode_bit(st.is_rep0_long, state_pos_idx, 0)
-            st.state = state_update_short_rep(st.state)
+            st.state = state_update_short_rep(state)
             pos += 1
         } else {
             // Literal
             rc.encode_bit(st.is_match, state_pos_idx, 0)
-            encode_literal(st, rc, data, pos, dict_base)
+            encode_literal(st, lit_probs, rc, data, pos, dict_base)
             pos += 1
         }
     }
 
     if write_eopm {
-        let rel_pos = pos - dict_base
+        let rel_pos = pos >= dict_base ? (pos - dict_base) : 0
         let pos_state = rel_pos & st.pb_mask
-        let state_pos_idx = (st.state << 4) + pos_state
-        rc.encode_bit(st.is_match, state_pos_idx, 1)
-        rc.encode_bit(st.is_rep, st.state, 0)
-        st.len_coder.encode(rc, pos_state, 0)
-        encode_dist(st, rc, 0xffffffff, LZMA_MATCH_MIN_LEN)
+        let state = st.state
+        if state < 12 && pos_state < 16 {
+            let state_pos_idx = (state << 4) + pos_state
+            rc.encode_bit(st.is_match, state_pos_idx, 1)
+            rc.encode_bit(st.is_rep, state, 0)
+            st.len_coder.encode(rc, pos_state, 0)
+            encode_dist(st, rc, 0xffffffff, LZMA_MATCH_MIN_LEN)
+        }
     }
 
     rc.flush()

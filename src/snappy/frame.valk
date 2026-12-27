@@ -93,18 +93,18 @@ fn decompress_framed_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         if ctype == 0xff {
             if !is_stream_ident_payload(payload) : throw .invalid_input
         } else if ctype == 0x00 {
-            if clen < 4 : throw .invalid_input
+            if payload.length < 4 : throw .invalid_input
             let expected_crc = read_u32_le(payload, 0)
             let rem_limit = limit - produced
             let chunk_limit = rem_limit < SNAPPY_FRAME_CHUNK_MAX ? rem_limit : SNAPPY_FRAME_CHUNK_MAX
             chunk_out.clear()
-            let n = decompress_block_buf(payload.view(4, clen - 4), chunk_out, chunk_limit) !>
+            let n = decompress_block_buf(payload.view(4, payload.length - 4), chunk_out, chunk_limit) !>
             if masked_crc32c(chunk_out) != expected_crc : throw .checksum
             out.write(chunk_out)
             produced += n
         } else if ctype == 0x01 {
-            if clen < 4 : throw .invalid_input
-            let raw_len = clen - 4
+            if payload.length < 4 : throw .invalid_input
+            let raw_len = payload.length - 4
             if raw_len > SNAPPY_FRAME_CHUNK_MAX : throw .invalid_input
             if raw_len > limit - produced : throw .too_large
             let expected_crc = read_u32_le(payload, 0)
@@ -332,19 +332,21 @@ fn decompress_framed_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                 if !is_stream_ident_payload(this.raw_chunk) : throw .read
                 continue
             } else if ctype == 0x00 {
-                if clen < 4 : throw .read
-                let expected_crc = read_u32_le(this.raw_chunk, 0)
+                let chunk: local &[u8] = this.raw_chunk
+                if chunk.length < 4 : throw .read
+                let expected_crc = read_u32_le(chunk, 0)
                 this.decoded.clear()
                 this.pos = 0
-                decompress_block_buf(this.raw_chunk.view(4, clen - 4), this.decoded, SNAPPY_FRAME_CHUNK_MAX) ! throw .read
+                decompress_block_buf(chunk.view(4, chunk.length - 4), this.decoded, SNAPPY_FRAME_CHUNK_MAX) ! throw .read
                 if masked_crc32c(this.decoded) != expected_crc : throw .read
                 if this.decoded.length > 0 : return true
             } else if ctype == 0x01 {
-                if clen < 4 : throw .read
-                let raw_len = clen - 4
+                let chunk: local &[u8] = this.raw_chunk
+                if chunk.length < 4 : throw .read
+                let raw_len = chunk.length - 4
                 if raw_len > SNAPPY_FRAME_CHUNK_MAX : throw .read
-                let expected_crc = read_u32_le(this.raw_chunk, 0)
-                let payload = this.raw_chunk.view(4, raw_len)
+                let expected_crc = read_u32_le(chunk, 0)
+                let payload = chunk.view(4, raw_len)
                 if masked_crc32c(payload) != expected_crc : throw .read
                 this.decoded.clear()
                 this.pos = 0

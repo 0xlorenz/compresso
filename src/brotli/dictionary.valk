@@ -35,6 +35,7 @@ fn br_dict_init() {
         }
     }
     let raw = compress.decompress(comp, compress.Format.deflate, 122784) ! panic("Failed to inflate RFC 7932 Brotli static dictionary")
+    if raw.bytes < 122784 : panic("Inflated Brotli static dictionary truncated")
     each 0 .. 122784 as i {
         br_dict_data[i] = raw[i]
     }
@@ -197,16 +198,18 @@ fn br_tr_suffix(id: uint) String {
 }
 
 fn to_upper_case(buf: local mut &[u8], pos: uint, len: uint) uint {
+    if pos >= buf.length : return 1
+    let lim = len <= buf.length ? len : buf.length
     let b = buf[pos]
     if b < 192 {
         if b >= 97 && b <= 122 : buf[pos] = b ^ 32
         return 1
     }
     if b < 224 {
-        if pos + 1 < len : buf[pos + 1] = buf[pos + 1] ^ 32
+        if pos + 1 < lim : buf[pos + 1] = buf[pos + 1] ^ 32
         return 2
     }
-    if pos + 2 < len : buf[pos + 2] = buf[pos + 2] ^ 5
+    if pos + 2 < lim : buf[pos + 2] = buf[pos + 2] ^ 5
     return 3
 }
 
@@ -236,9 +239,12 @@ fn apply_dict_word(out: ByteBuffer, word_len: uint, word_id: uint, transform_id:
 
     if prefix.bytes > 0 : out.write(prefix)
     if rem_len > 0 {
+        if rem_len > 24 || off > 122784 || omit_first > 122784 - off : throw .invalid_input
+        let base = off + omit_first
+        if rem_len > 122784 - base : throw .invalid_input
         let tmp: [u8 x 24] = { 0... }
         each 0 .. rem_len as i {
-            tmp[i] = br_dict_data[off + omit_first + i]
+            tmp[i] = br_dict_data[base + i]
         }
         if kind == 10 {
             to_upper_case(tmp, 0, rem_len)

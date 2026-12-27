@@ -1,6 +1,7 @@
+use valk.core
 use valk.sync
 
-// Slicing-by-8 CRC-32C (Castagnoli, poly 0x82F63B78) and Snappy masked checksum.
+// Hardware PCLMULQDQ + slicing-by-8 CRC-32C (Castagnoli, poly 0x82F63B78) and Snappy masked checksum.
 
 @shared crc32c_tables: [[u32 x 256] x 8] (@undefined)
 shared crc32c_once: sync.Once (.{})
@@ -22,27 +23,90 @@ fn crc32c_init() {
     }
 }
 
-/// Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
+#if ARCH == "x64"
+// Carry-less multiply folding (Intel "Fast CRC Computation Using PCLMULQDQ") for reflected
+// CRC-32C (Castagnoli, 0x82F63B78). `data` length is a multiple of 16, at least 64.
+fn crc32c_fold_pclmul(data: local &[u8], c: u32) u32 $target_pclmul {
+    let k1: u64 = 0x740eef02
+    let k2: u64 = 0x9e4addf8
+    let k3: u64 = 0xf20c0dfe
+    let k4: u64 = 0x14cd00bd6
+    let k5: u64 = 0xdd45aab8
+    let poly: u64 = 0x105ec76f1
+    let mu: u64 = 0xdea713f1
+    let low32: u64 = 0xffffffff
+    let length = data.length
+    if length < 64 : return c
+    let x1 = crc32c_load16(data, 0) ^ $insert($splat[u64x2](0), 0, c.to(u64))
+    let x2 = crc32c_load16(data, 16)
+    let x3 = crc32c_load16(data, 32)
+    let x4 = crc32c_load16(data, 48)
+    let at: uint = 64
+    while at + 64 <= length {
+        x1 = crc32c_fold(x1, k1, k2) ^ crc32c_load16(data, at)
+        x2 = crc32c_fold(x2, k1, k2) ^ crc32c_load16(data, at + 16)
+        x3 = crc32c_fold(x3, k1, k2) ^ crc32c_load16(data, at + 32)
+        x4 = crc32c_fold(x4, k1, k2) ^ crc32c_load16(data, at + 48)
+        at += 64
+    }
+    x1 = crc32c_fold(x1, k3, k4) ^ x2
+    x1 = crc32c_fold(x1, k3, k4) ^ x3
+    x1 = crc32c_fold(x1, k3, k4) ^ x4
+    while at + 16 <= length {
+        x1 = crc32c_fold(x1, k3, k4) ^ crc32c_load16(data, at)
+        at += 16
+    }
+    let low = $extract(x1, 0)
+    let high = $extract(x1, 1)
+    let t = $clmul(low, k4)
+    let a0 = high ^ $extract(t, 0)
+    let a1 = $extract(t, 1)
+    let m = $clmul(a0 & low32, k5)
+    let b0 = $extract(m, 0) ^ ((a0 >> 32) | (a1 << 32))
+    let q = $extract($clmul(b0 & low32, mu), 0) & low32
+    let r = $extract($clmul(q, poly), 0) ^ b0
+    return (r >> 32).to(u32)
+}
+
+fn crc32c_load16(data: local &[u8], at: uint) u64x2 $target_pclmul {
+    return $bitcast[u64x2]($load[u8x16](data, at))
+}
+
+fn crc32c_fold(x: u64x2, k_low: u64, k_high: u64) u64x2 $target_pclmul {
+    return $clmul($extract(x, 0), k_low) ^ $clmul($extract(x, 1), k_high)
+}
+#end
+
+/// Computes the CRC-32C (Castagnoli) checksum of `data` using PCLMULQDQ when available,
+/// falling back to slicing-by-8 tables.
 ///
 /// Pass the previous result as `crc` to compute a running checksum across chunks.
 + fn crc32c(data: local &[u8], crc: u32 (0)) u32 {
-    crc32c_once.call(fn() => crc32c_init())
     let c = crc ^ 0xffffffff
     let len = data.length
     let i: uint = 0
 
+    #if ARCH == "x64"
+    if len >= 64 && core.cpu_has(.pclmul) {
+        let folded = len & ~(15).to(uint)
+        c = crc32c_fold_pclmul(data.view(0, folded), c)
+        i = folded
+        if i == len : return c ^ 0xffffffff
+    }
+    #end
+
+    crc32c_once.call(fn() => crc32c_init())
     while i + 8 <= len {
-        let w = $bitcast[u32x2]($load[u8x8](data, i))
-        let lo = $extract(w, 0) ^ c
-        let hi = $extract(w, 1)
+        let lo = data.read_u32_le(i) ^ c
+        let t_hi = crc32c_tables[3][data[i + 4].to(uint)]
+            ^ crc32c_tables[2][data[i + 5].to(uint)]
+            ^ crc32c_tables[1][data[i + 6].to(uint)]
+            ^ crc32c_tables[0][data[i + 7].to(uint)]
         c = crc32c_tables[7][(lo & 0xff).to(uint)]
             ^ crc32c_tables[6][((lo >> 8) & 0xff).to(uint)]
             ^ crc32c_tables[5][((lo >> 16) & 0xff).to(uint)]
             ^ crc32c_tables[4][(lo >> 24).to(uint)]
-            ^ crc32c_tables[3][(hi & 0xff).to(uint)]
-            ^ crc32c_tables[2][((hi >> 8) & 0xff).to(uint)]
-            ^ crc32c_tables[1][((hi >> 16) & 0xff).to(uint)]
-            ^ crc32c_tables[0][(hi >> 24).to(uint)]
+            ^ t_hi
         i += 8
     }
 

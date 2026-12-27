@@ -159,7 +159,7 @@ fn compress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Error {
         let found = false
         let found_code: u32 = 0
 
-        while gens[slot] == gen {
+        while slot < LZW_HASH_SIZE && gens[slot] == gen {
             if keys[slot] == key {
                 found = true
                 found_code = vals[slot].to(u32)
@@ -173,7 +173,7 @@ fn compress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Error {
         } else {
             bw.write_code(prefix, width)
 
-            if next_code < reset_limit {
+            if next_code < reset_limit && slot < LZW_HASH_SIZE {
                 keys[slot] = key
                 vals[slot] = next_code.to(u16)
                 gens[slot] = gen
@@ -242,7 +242,7 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
 
     while true {
         if $unlikely(nbits < width) {
-            if is_lsb && pos + 8 <= dlen {
+            if is_lsb && pos <= dlen && dlen - pos >= 8 {
                 let w = $bitcast[u32x2]($load[u8x8](data, pos))
                 let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
                 let bytes = (63 - nbits.to(uint)) >> 3
@@ -299,6 +299,7 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
                 out.resize(dst.length * 2 + 64)
                 dst = out.view(0, out.length)
             }
+            if $unlikely(op >= dst.length) { out.truncate(op); throw .too_large }
             first_char = code.to(u8)
             dst[op] = first_char
             op += 1
@@ -319,12 +320,13 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
         }
 
         while cur >= clear_code {
-            if $unlikely(cur < first_code || sp >= 4096) { out.truncate(op); throw .invalid_input }
+            if $unlikely(cur < first_code || cur >= 4096 || sp >= 4095) { out.truncate(op); throw .invalid_input }
             stack[sp] = suffixes[cur.to(uint)]
             sp += 1
             cur = prefixes[cur.to(uint)].to(u32)
         }
 
+        if $unlikely(sp >= 4096) { out.truncate(op); throw .invalid_input }
         first_char = cur.to(u8)
         stack[sp] = first_char
         sp += 1
@@ -337,15 +339,14 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
             out.resize(grown)
             dst = out.view(0, out.length)
         }
+        if $unlikely(op > dst.length || sp > dst.length - op || sp > 4096) { out.truncate(op); throw .too_large }
 
-        let k = sp
-        while k > 0 {
-            k -= 1
-            dst[op] = stack[k]
-            op += 1
+        each 0 .. sp as j {
+            dst[op + j] = stack[sp - 1 - j]
         }
+        op += sp
 
-        if next_code < max_table {
+        if next_code < max_table && next_code < 4096 {
             prefixes[next_code.to(uint)] = prev_code.to(u16)
             suffixes[next_code.to(uint)] = first_char
             next_code += 1

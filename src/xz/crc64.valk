@@ -1,6 +1,7 @@
+use valk.core
 use valk.sync
 
-// Slicing-by-8 CRC-64 ECMA-182 (reflected polynomial 0xC96C5795D7870F42) used by XZ.
+// Hardware PCLMULQDQ + slicing-by-8 CRC-64 ECMA-182 (reflected polynomial 0xC96C5795D7870F42) used by XZ.
 
 @shared xz_crc64_tables: [[u64 x 256] x 8] (@undefined)
 shared xz_crc64_once: sync.Once (.{})
@@ -22,15 +23,76 @@ fn xz_crc64_init() {
     }
 }
 
-/// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
+#if ARCH == "x64"
+// Carry-less multiply folding for reflected CRC-64-XZ (ECMA-182, 0xC96C5795D7870F42).
+// `data` length is a multiple of 16, at least 64.
+fn crc64_fold_pclmul(data: local &[u8], c: u64) u64 $target_pclmul {
+    let k1: u64 = 0x6ae3efbb9dd441f3
+    let k2: u64 = 0x081f6054a7842df4
+    let k3: u64 = 0xe05dd497ca393ae4
+    let k4: u64 = 0xdabe95afc7875f40
+    let mu: u64 = 0x4e1f23360b94b1ea
+    let poly: u64 = 0xc96c5795d7870f42
+    let length = data.length
+    if length < 64 : return c
+    let x1 = crc64_load16(data, 0) ^ $insert($splat[u64x2](0), 0, c)
+    let x2 = crc64_load16(data, 16)
+    let x3 = crc64_load16(data, 32)
+    let x4 = crc64_load16(data, 48)
+    let at: uint = 64
+    while at + 64 <= length {
+        x1 = crc64_fold(x1, k1, k2) ^ crc64_load16(data, at)
+        x2 = crc64_fold(x2, k1, k2) ^ crc64_load16(data, at + 16)
+        x3 = crc64_fold(x3, k1, k2) ^ crc64_load16(data, at + 32)
+        x4 = crc64_fold(x4, k1, k2) ^ crc64_load16(data, at + 48)
+        at += 64
+    }
+    x1 = crc64_fold(x1, k3, k4) ^ x2
+    x1 = crc64_fold(x1, k3, k4) ^ x3
+    x1 = crc64_fold(x1, k3, k4) ^ x4
+    while at + 16 <= length {
+        x1 = crc64_fold(x1, k3, k4) ^ crc64_load16(data, at)
+        at += 16
+    }
+    // Fold 128-bit lane to [a_lo, a_hi], then Barrett-reduce modulo reflected ECMA-182
+    let p = $clmul($extract(x1, 0), k4)
+    let a_lo = $extract(p, 0) ^ $extract(x1, 1)
+    let a_hi = $extract(p, 1)
+    let q_lo = $extract($clmul(a_lo, mu), 0)
+    let q = a_lo ^ (q_lo << 1)
+    let r = $clmul(q, poly)
+    let rem = ($extract(r, 1) << 1) | ($extract(r, 0) >> 63)
+    return a_hi ^ rem
+}
+
+fn crc64_load16(data: local &[u8], at: uint) u64x2 $target_pclmul {
+    return $bitcast[u64x2]($load[u8x16](data, at))
+}
+
+fn crc64_fold(x: u64x2, k_low: u64, k_high: u64) u64x2 $target_pclmul {
+    return $clmul($extract(x, 0), k_low) ^ $clmul($extract(x, 1), k_high)
+}
+#end
+
+/// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using PCLMULQDQ
+/// when available, falling back to slicing-by-8 tables.
 ///
 /// Pass the previous result as `crc` to compute a running checksum across chunks.
 + fn crc64(data: local &[u8], crc: u64 (0)) u64 {
-    xz_crc64_once.call(fn() => xz_crc64_init())
     let c = crc ^ u64.$max
     let len = data.length
     let i: uint = 0
 
+    #if ARCH == "x64"
+    if len >= 64 && core.cpu_has(.pclmul) {
+        let folded = len & ~(15).to(uint)
+        c = crc64_fold_pclmul(data.view(0, folded), c)
+        i = folded
+        if i == len : return c ^ u64.$max
+    }
+    #end
+
+    xz_crc64_once.call(fn() => xz_crc64_init())
     while i + 8 <= len {
         let w = $bitcast[u32x2]($load[u8x8](data, i))
         let v = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)

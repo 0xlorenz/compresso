@@ -38,6 +38,8 @@ class BitWriter {
 }
 
 fn d64_match_len(data: local &[u8], a: uint, b: uint, max_ml: uint) uint $inline {
+    if $unlikely(a > b || b > data.length || max_ml > data.length - b) : return 3
+    if $unlikely(max_ml < 3) : return max_ml
     let m: uint = 3
     while m + 16 <= max_ml {
         let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
@@ -179,12 +181,13 @@ fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final
 
     each tokens as tok {
         if tok.dist == 0 {
-            lit_freqs[tok.val.to(uint)] += 1
+            let v = tok.val.to(uint)
+            if v < 286 : lit_freqs[v] += 1
         } else {
             let lsym, _, _ = length_to_code(tok.val.to(uint))
             let dsym, _, _ = dist_to_code(tok.dist.to(uint))
-            lit_freqs[lsym] += 1
-            dist_freqs[dsym] += 1
+            if lsym < 286 : lit_freqs[lsym] += 1
+            if dsym < 32 : dist_freqs[dsym] += 1
         }
     }
 
@@ -201,6 +204,8 @@ fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final
 
     // RLE-encode combined lengths for dynamic header
     let combined: [u8 x 318] = { 0... }
+    if hlit > 286 : hlit = 286
+    if hdist > 32 : hdist = 32
     each 0 .. hlit as i { combined[i] = lit_lens[i] }
     each 0 .. hdist as i { combined[hlit + i] = dist_lens[i] }
 
@@ -210,18 +215,25 @@ fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final
     encode_rle_lengths(combined_s.view(0, hlit + hdist), rle_syms, rle_extra)
 
     let cl_freqs: [u32 x 19] = { 0... }
-    each rle_syms as s { cl_freqs[s.to(uint)] += 1 }
+    each rle_syms as s {
+        let si = s.to(uint)
+        if si < 19 : cl_freqs[si] += 1
+    }
     let cl_lens: [u8 x 19] = { 0... }
     build_huff_lengths(cl_freqs, cl_lens, 7)
 
     let hclen: uint = 19
-    while hclen > 4 && cl_lens[cl_order(hclen - 1)] == 0 { hclen -= 1 }
+    while hclen > 4 {
+        let cidx = cl_order(hclen - 1)
+        if cidx >= 19 || cl_lens[cidx] != 0 : break
+        hclen -= 1
+    }
 
     // Estimate dynamic vs fixed vs stored bit costs
     let dyn_bits: uint = 3 + 5 + 5 + 4 + hclen * 3
     each 0 .. rle_syms.length as i {
         let s = rle_syms[i].to(uint)
-        dyn_bits += cl_lens[s].to(uint)
+        if s < 19 : dyn_bits += cl_lens[s].to(uint)
         if s == 16 : dyn_bits += 2
         else if s == 17 : dyn_bits += 3
         else if s == 18 : dyn_bits += 7
@@ -267,13 +279,15 @@ fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final
         bw.write_bits((hdist - 1).to(u32), 5)
         bw.write_bits((hclen - 4).to(u32), 4)
         each 0 .. hclen as i {
-            bw.write_bits(cl_lens[cl_order(i)].to(u32), 3)
+            let cidx = cl_order(i)
+            if cidx < 19 : bw.write_bits(cl_lens[cidx].to(u32), 3)
         }
         let cl_codes: [u16 x 19] = { 0... }
         build_huff_codes(cl_lens, cl_codes, 7)
-        each 0 .. rle_syms.length as i {
+        let rle_n = rle_syms.length < rle_extra.length ? rle_syms.length : rle_extra.length
+        each 0 .. rle_n as i {
             let s = rle_syms[i].to(uint)
-            bw.write_bits(cl_codes[s].to(u32), cl_lens[s].to(uint))
+            if s < 19 : bw.write_bits(cl_codes[s].to(u32), cl_lens[s].to(uint))
             if s == 16 : bw.write_bits(rle_extra[i].to(u32), 2)
             else if s == 17 : bw.write_bits(rle_extra[i].to(u32), 3)
             else if s == 18 : bw.write_bits(rle_extra[i].to(u32), 7)
@@ -299,14 +313,14 @@ fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final
     each tokens as tok {
         if tok.dist == 0 {
             let sym = tok.val.to(uint)
-            bw.write_bits(lit_codes[sym].to(u32), use_lit_lens[sym].to(uint))
+            if sym < 288 : bw.write_bits(lit_codes[sym].to(u32), use_lit_lens[sym].to(uint))
         } else {
             let lsym, lextra, lbits = length_to_code(tok.val.to(uint))
-            bw.write_bits(lit_codes[lsym].to(u32), use_lit_lens[lsym].to(uint))
+            if lsym < 288 : bw.write_bits(lit_codes[lsym].to(u32), use_lit_lens[lsym].to(uint))
             if lbits > 0 : bw.write_bits(lextra.to(u32), lbits)
 
             let dsym, dextra, dbits = dist_to_code(tok.dist.to(uint))
-            bw.write_bits(dist_codes[dsym].to(u32), use_dist_lens[dsym].to(uint))
+            if dsym < 32 : bw.write_bits(dist_codes[dsym].to(u32), use_dist_lens[dsym].to(uint))
             if dbits > 0 : bw.write_bits(dextra.to(u32), dbits)
         }
     }
@@ -360,8 +374,9 @@ fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
     let max_chain: uint = lvl <= 1 ? 4 : (lvl <= 3 ? 10 : (lvl <= 6 ? 24 : 128))
     let ws = get_d64_enc_ws()
     ws.prepare()
-    let head = ws.head
-    let prev = ws.prev
+    let head = ws.head.view()
+    let prev = ws.prev.view()
+    if head.length < D64_HASH_SIZE || prev.length < D64_WINDOW_SIZE : return
     let tokens = ws.tokens
     let block_start: uint = 0
     let len = data.length
@@ -371,30 +386,30 @@ fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
         let best_len: uint = 0
         let best_dist: uint = 0
 
-        if pos + 3 <= len {
-            let h = d64_hash3(data, pos)
+        if len - pos >= 3 {
+            let h = d64_hash3(data, pos) & (D64_HASH_SIZE - 1)
             let cur = head[h]
             prev[pos & D64_WINDOW_MASK] = cur
             head[h] = pos.to(i32)
 
             let chain = max_chain
-            let max_ml = len - pos
-            if max_ml > D64_MAX_MATCH : max_ml = D64_MAX_MATCH
+            let rem_ml = len - pos
+            let max_ml = rem_ml > D64_MAX_MATCH ? D64_MAX_MATCH : rem_ml
 
             while cur >= 0 && chain > 0 {
                 let cpos = cur.to(uint)
-                if pos <= cpos : break
+                if cpos >= pos : break
                 let dist = pos - cpos
                 if dist > D64_WINDOW_SIZE : break
 
                 if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1] && data[cpos + 2] == data[pos + 2] {
-                    if best_len < 3 || data[cpos + best_len] == data[pos + best_len] {
+                    if best_len < 3 || (best_len < max_ml && data[cpos + best_len] == data[pos + best_len]) {
                         let mlen = d64_match_len(data, cpos, pos, max_ml)
                         if mlen > best_len {
                             best_len = mlen
                             best_dist = dist
                             if best_len >= 128 && lvl <= 6 : break
-                            if best_len == max_ml : break
+                            if best_len >= max_ml : break
                         }
                     }
                 }
@@ -410,13 +425,16 @@ fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
             tokens.append(Token { val: best_len.to(u32), dist: best_dist.to(u32) })
             // Insert intermediate positions into hash chains (capped for long RLE matches)
             let insert_limit = best_len > 64 ? 64 : best_len
-            let k: uint = 1
-            while k < insert_limit && pos + k + 3 <= len {
-                let p = pos + k
-                let h = d64_hash3(data, p)
-                prev[p & D64_WINDOW_MASK] = head[h]
-                head[h] = p.to(i32)
-                k += 1
+            if len >= 3 {
+                let ilim = len - 3
+                let k: uint = 1
+                while k < insert_limit && pos <= ilim && k <= ilim - pos {
+                    let p = pos + k
+                    let h = d64_hash3(data, p) & (D64_HASH_SIZE - 1)
+                    prev[p & D64_WINDOW_MASK] = head[h]
+                    head[h] = p.to(i32)
+                    k += 1
+                }
             }
             pos += best_len
         } else {

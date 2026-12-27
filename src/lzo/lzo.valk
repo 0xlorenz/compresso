@@ -16,19 +16,14 @@ fn read_u32_fast(data: local &[u8], off: uint) u32 $inline {
     return $extract($bitcast[u32x2]($load[u8x8](data, off)), 0)
 }
 
-fn read_u32_le(data: local &[u8], off: uint) u32 $inline {
-    return data[off].to(u32)
-        | (data[off + 1].to(u32) << 8)
-        | (data[off + 2].to(u32) << 16)
-        | (data[off + 3].to(u32) << 24)
-}
-
 fn lzo_hash(v: u32) uint $inline {
     return ((v * 0x1824429d) >> (32 - LZO_HASH_BITS)).to(uint)
 }
 
 fn lzo_match_len(data: local &[u8], a: uint, b: uint, end: uint) uint $inline {
+    if $unlikely(a > b || b > end || end > data.length) : return 4
     let max_len = end - b
+    if $unlikely(max_len < 4) : return max_len
     let m: uint = 4
     while m + 16 <= max_len {
         let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
@@ -51,11 +46,12 @@ fn lzo_match_len(data: local &[u8], a: uint, b: uint, end: uint) uint $inline {
 }
 
 fn copy_lit_fast(src: local &[u8], ip: uint, dst: local mut &[u8], op: uint, lit_len: uint) $inline {
-    if $likely(lit_len <= 16 && ip + 16 <= src.length && op + 16 <= dst.length) {
+    if $unlikely(ip > src.length || op > dst.length || lit_len > src.length - ip || lit_len > dst.length - op) : return
+    if $likely(lit_len <= 16 && src.length - ip >= 16 && dst.length - op >= 16) {
         $store(dst, op, $load[u8x16](src, ip))
         return
     }
-    if $likely(lit_len <= 32 && ip + 32 <= src.length && op + 32 <= dst.length) {
+    if $likely(lit_len <= 32 && src.length - ip >= 32 && dst.length - op >= 32) {
         $store(dst, op, $load[u8x16](src, ip))
         $store(dst, op + 16, $load[u8x16](src, ip + 16))
         return
@@ -64,14 +60,15 @@ fn copy_lit_fast(src: local &[u8], ip: uint, dst: local mut &[u8], op: uint, lit
 }
 
 fn copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, match_len: uint) $inline {
-    let mstart = op - offset
     let dlen = dst.length
+    if $unlikely(offset == 0 || offset > op || op > dlen || match_len > dlen - op) : return
+    let mstart = op - offset
     if $likely(offset >= 16) {
-        if $likely(match_len <= 16 && op + 16 <= dlen) {
+        if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
             return
         }
-        if $likely(match_len <= 32 && op + 32 <= dlen) {
+        if $likely(match_len <= 32 && dlen - op >= 32) {
             $store(dst, op, $load[u8x16](dst, mstart))
             $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
             return
@@ -92,11 +89,11 @@ fn copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, match_len: uint
         return
     }
     if $likely(offset >= 8) {
-        if $likely(match_len <= 8 && op + 8 <= dlen) {
+        if $likely(match_len <= 8 && dlen - op >= 8) {
             $store(dst, op, $load[u8x8](dst, mstart))
             return
         }
-        if $likely(match_len <= 16 && op + 16 <= dlen) {
+        if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x8](dst, mstart))
             $store(dst, op + 8, $load[u8x8](dst, mstart + 8))
             return
@@ -146,7 +143,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         dst[p] = 0
         p = write_zero_ext_in(dst, p + 1, t - 18) !>
     }
-    if $unlikely(t > dst.length - p) : throw .too_large
+    if $unlikely(p > dst.length || t > dst.length - p) : throw .too_large
     copy_lit_fast(src, start, dst, p, t)
     return p + t
 }
@@ -191,10 +188,10 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
     let has_prev_match = false
     let state_pos: uint = 0
 
-    table[lzo_hash(read_u32_fast(data, 0))] = 1
-    table[lzo_hash(read_u32_fast(data, 1))] = 2
-    table[lzo_hash(read_u32_fast(data, 2))] = 3
-    table[lzo_hash(read_u32_fast(data, 3))] = 4
+    table[lzo_hash(read_u32_fast(data, 0)) & 0x3fff] = 1
+    table[lzo_hash(read_u32_fast(data, 1)) & 0x3fff] = 2
+    table[lzo_hash(read_u32_fast(data, 2)) & 0x3fff] = 3
+    table[lzo_hash(read_u32_fast(data, 3)) & 0x3fff] = 4
 
     while ip < ip_limit {
         let skip: uint = 32
@@ -203,14 +200,13 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
 
         while ip < ip_limit {
             let v = read_u32_fast(data, ip)
-            let h = lzo_hash(v)
+            let h = lzo_hash(v) & 0x3fff
             let prev = table[h].to(uint)
             table[h] = (ip + 1).to(u32)
 
             if prev > 0 {
                 let cand = prev - 1
-                let dist = ip - cand
-                if dist <= LZO_M4_MAX_OFFSET && read_u32_fast(data, cand) == v {
+                if cand < ip && ip - cand <= LZO_M4_MAX_OFFSET && read_u32_fast(data, cand) == v {
                     m_pos = cand
                     found = true
                     break
@@ -229,12 +225,13 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         let lit_len = ip - ii
         if lit_len > 0 {
             if $likely(lit_len <= 3 && has_prev_match) {
+                if $unlikely(state_pos >= dlen) : throw .too_large
                 dst[state_pos] = dst[state_pos] | lit_len.to(u8)
-                if $unlikely(lit_len > dlen - op) : throw .too_large
+                if $unlikely(op > dlen || lit_len > dlen - op) : throw .too_large
                 copy_lit_fast(data, ii, dst, op, lit_len)
                 op += lit_len
             } else if !has_prev_match && lit_len <= 238 {
-                if $unlikely(lit_len + 1 > dlen - op) : throw .too_large
+                if $unlikely(op > dlen || lit_len + 1 > dlen - op) : throw .too_large
                 dst[op] = (17 + lit_len).to(u8)
                 copy_lit_fast(data, ii, dst, op + 1, lit_len)
                 op += 1 + lit_len
@@ -245,7 +242,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
 
         let m_off = ip - m_pos
         if $likely(m_len <= LZO_M2_MAX_LEN && m_off <= LZO_M2_MAX_OFFSET) {
-            if $unlikely(dlen - op < 2) : throw .too_large
+            if $unlikely(op > dlen || dlen - op < 2) : throw .too_large
             let off_m1 = m_off - 1
             state_pos = op
             dst[op] = (((m_len - 1) << 5) | ((off_m1 & 7) << 2)).to(u8)
@@ -254,14 +251,14 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         } else if m_off <= LZO_M3_MAX_OFFSET {
             let off_m1 = m_off - 1
             if m_len <= LZO_M3_MAX_LEN {
-                if $unlikely(dlen - op < 3) : throw .too_large
+                if $unlikely(op > dlen || dlen - op < 3) : throw .too_large
                 dst[op] = (32 | (m_len - 2)).to(u8)
                 op += 1
             } else {
                 if $unlikely(op >= dlen) : throw .too_large
                 dst[op] = 32
                 op = write_zero_ext_in(dst, op + 1, m_len - LZO_M3_MAX_LEN) !>
-                if $unlikely(dlen - op < 2) : throw .too_large
+                if $unlikely(op > dlen || dlen - op < 2) : throw .too_large
             }
             state_pos = op
             dst[op] = ((off_m1 & 63) << 2).to(u8)
@@ -271,14 +268,14 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
             let off_adj = m_off - 0x4000
             let bit3 = (off_adj & 0x4000) >> 11
             if m_len <= LZO_M4_MAX_LEN {
-                if $unlikely(dlen - op < 3) : throw .too_large
+                if $unlikely(op > dlen || dlen - op < 3) : throw .too_large
                 dst[op] = (16 | bit3 | (m_len - 2)).to(u8)
                 op += 1
             } else {
                 if $unlikely(op >= dlen) : throw .too_large
                 dst[op] = (16 | bit3).to(u8)
                 op = write_zero_ext_in(dst, op + 1, m_len - LZO_M4_MAX_LEN) !>
-                if $unlikely(dlen - op < 2) : throw .too_large
+                if $unlikely(op > dlen || dlen - op < 2) : throw .too_large
             }
             state_pos = op
             dst[op] = ((off_adj & 63) << 2).to(u8)
@@ -289,20 +286,22 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
 
         ip += m_len
         ii = ip
-        if ip < ip_limit {
-            table[lzo_hash(read_u32_fast(data, ip - 2))] = (ip - 1).to(u32)
+        if ip >= 2 && ip < ip_limit {
+            table[lzo_hash(read_u32_fast(data, ip - 2)) & 0x3fff] = (ip - 1).to(u32)
         }
     }
 
+    if ii > ip_end : ii = ip_end
     let rem = ip_end - ii
     if rem > 0 {
         if rem <= 3 && has_prev_match {
+            if state_pos >= dlen : throw .too_large
             dst[state_pos] = dst[state_pos] | rem.to(u8)
-            if rem > dlen - op : throw .too_large
+            if op > dlen || rem > dlen - op : throw .too_large
             mem.copy(data.view(ii, rem), dst.view(op, rem))
             op += rem
         } else if !has_prev_match && rem <= 238 {
-            if rem + 1 > dlen - op : throw .too_large
+            if op > dlen || rem + 1 > dlen - op : throw .too_large
             dst[op] = (17 + rem).to(u8)
             mem.copy(data.view(ii, rem), dst.view(op + 1, rem))
             op += 1 + rem
@@ -311,7 +310,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         }
     }
 
-    if dlen - op < 3 : throw .too_large
+    if op > dlen || dlen - op < 3 : throw .too_large
     dst[op] = 17
     dst[op + 1] = 0
     dst[op + 2] = 0
@@ -378,13 +377,22 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
                 if $unlikely(ip >= len) : throw .truncated
                 let b = data[ip].to(uint)
                 ip += 1
-                let m_off = (state == 1 ? 2049 : 1) + (t >> 2) + (b << 2)
-                let m_len: uint = state == 1 ? 3 : 2
+                let base_off: uint = state == 1 ? 2049 : 1
+                let m_off = base_off + (t >> 2) + (b << 2)
                 if $unlikely(m_off == 0 || m_off > op) : throw .invalid_input
-                if $unlikely(m_len > dst_len - op) : throw .too_large
                 let msrc = op - m_off
-                each 0 .. m_len as i { dst[op + i] = dst[msrc + i] }
-                op += m_len
+                if state == 1 {
+                    if $unlikely(dst_len < 3 || op > dst_len - 3) : throw .too_large
+                    dst[op] = dst[msrc]
+                    dst[op + 1] = dst[msrc + 1]
+                    dst[op + 2] = dst[msrc + 2]
+                    op += 3
+                } else {
+                    if $unlikely(dst_len < 2 || op > dst_len - 2) : throw .too_large
+                    dst[op] = dst[msrc]
+                    dst[op + 1] = dst[msrc + 1]
+                    op += 2
+                }
 
                 let next_lit = t & 3
                 if next_lit > 0 {
@@ -431,7 +439,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
                     l += 255
                 }
             }
-            if $unlikely(len - ip < 2) : throw .truncated
+            if $unlikely(ip > len || len - ip < 2) : throw .truncated
             let w = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
             ip += 2
             m_off = 1 + (w >> 2)
@@ -454,7 +462,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
                     l += 255
                 }
             }
-            if $unlikely(len - ip < 2) : throw .truncated
+            if $unlikely(ip > len || len - ip < 2) : throw .truncated
             let w = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
             ip += 2
             let raw_off = hi + (w >> 2)
@@ -566,18 +574,29 @@ fn decompress_lzo1x_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error 
                 if $unlikely(ip >= len) { out.truncate(op); throw .truncated }
                 let b = data[ip].to(uint)
                 ip += 1
-                let m_off = (state == 1 ? 2049 : 1) + (t >> 2) + (b << 2)
+                let base_off: uint = state == 1 ? 2049 : 1
+                let m_off = base_off + (t >> 2) + (b << 2)
                 let m_len: uint = state == 1 ? 3 : 2
                 let written = op - out_start
-                if $unlikely(m_off == 0 || m_off > written) { out.truncate(op); throw .invalid_input }
+                if $unlikely(m_off == 0 || m_off > written || m_off > op) { out.truncate(op); throw .invalid_input }
                 if $unlikely(m_len > limit - written) { out.truncate(op); throw .too_large }
                 if $unlikely(op + 32 > dst.length) {
                     out.resize(dst.length * 2 + 64)
                     dst = out.view(0, out.length)
                 }
                 let msrc = op - m_off
-                each 0 .. m_len as i { dst[op + i] = dst[msrc + i] }
-                op += m_len
+                if state == 1 {
+                    if $unlikely(dst.length < 3 || op > dst.length - 3) { out.truncate(op); throw .too_large }
+                    dst[op] = dst[msrc]
+                    dst[op + 1] = dst[msrc + 1]
+                    dst[op + 2] = dst[msrc + 2]
+                    op += 3
+                } else {
+                    if $unlikely(dst.length < 2 || op > dst.length - 2) { out.truncate(op); throw .too_large }
+                    dst[op] = dst[msrc]
+                    dst[op + 1] = dst[msrc + 1]
+                    op += 2
+                }
 
                 let next_lit = t & 3
                 if next_lit > 0 {
@@ -624,7 +643,7 @@ fn decompress_lzo1x_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error 
                     l += 255
                 }
             }
-            if $unlikely(len - ip < 2) { out.truncate(op); throw .truncated }
+            if $unlikely(ip > len || len - ip < 2) { out.truncate(op); throw .truncated }
             let w = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
             ip += 2
             m_off = 1 + (w >> 2)
@@ -647,7 +666,7 @@ fn decompress_lzo1x_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error 
                     l += 255
                 }
             }
-            if $unlikely(len - ip < 2) { out.truncate(op); throw .truncated }
+            if $unlikely(ip > len || len - ip < 2) { out.truncate(op); throw .truncated }
             let w = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
             ip += 2
             let raw_off = hi + (w >> 2)
