@@ -1,0 +1,36 @@
+use valk.sync
+
+// MSB-first CRC-32 (polynomial 0x04C11DB7) used by bzip2.
+
+@shared bz2_crc_table: [u32 x 256] (@undefined)
+shared bz2_crc_once: sync.Once (.{})
+
+fn bz2_crc_init() {
+    each 0 .. 256 as i {
+        let c = i.to(u32) << 24
+        each 0 .. 8 as _ {
+            c = (c & 0x80000000) != 0 ? ((c << 1) ^ 0x04C11DB7) : (c << 1)
+        }
+        bz2_crc_table[i] = c
+    }
+}
+
+fn bz2_crc_update(crc: u32, b: u8) u32 $inline {
+    let idx = ((crc >> 24) ^ b.to(u32)) & 0xff
+    return (crc << 8) ^ bz2_crc_table[idx.to(uint)]
+}
+
+fn bz2_crc_update_slice(crc: u32, data: local &[u8]) u32 {
+    bz2_crc_once.call(fn() => bz2_crc_init())
+    let c = crc
+    each 0 .. data.length as i {
+        let idx = ((c >> 24) ^ data[i].to(u32)) & 0xff
+        c = (c << 8) ^ bz2_crc_table[idx.to(uint)]
+    }
+    return c
+}
+
+/// Computes the bzip2 MSB-first CRC-32 checksum of `data`.
++ fn crc32(data: local &[u8]) u32 {
+    return bz2_crc_update_slice(0xffffffff, data) ^ 0xffffffff
+}

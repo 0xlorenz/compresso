@@ -1,0 +1,35 @@
+use valk.sync
+
+// CRC-32C (Castagnoli) and Snappy masked checksum used by the Snappy framing format.
+
+@shared crc32c_table: [u32 x 256] (@undefined)
+shared crc32c_once: sync.Once (.{})
+
+fn crc32c_init() {
+    each 0 .. 256 as i {
+        let c = i.to(u32)
+        each 0 .. 8 as _ {
+            c = (c & 1) != 0 ? (0x82F63B78 ^ (c >> 1)) : (c >> 1)
+        }
+        crc32c_table[i] = c
+    }
+}
+
+/// Computes the CRC-32C (Castagnoli) checksum of `data`.
+///
+/// Pass the previous result as `crc` to compute a running checksum across chunks.
++ fn crc32c(data: local &[u8], crc: u32 (0)) u32 {
+    crc32c_once.call(fn() => crc32c_init())
+    let c = crc ^ 0xffffffff
+    each 0 .. data.length as i {
+        let idx = ((c ^ data[i].to(u32)) & 0xff).to(uint)
+        c = crc32c_table[idx] ^ (c >> 8)
+    }
+    return c ^ 0xffffffff
+}
+
+/// Computes the Snappy framing masked CRC-32C of `data`.
++ fn masked_crc32c(data: local &[u8]) u32 {
+    let c = crc32c(data, 0)
+    return ((c >> 15) | (c << 17)) + 0xa282ead8
+}

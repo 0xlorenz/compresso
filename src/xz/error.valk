@@ -1,0 +1,22 @@
+use valk.io
+
+/// Error returned when XZ compression or decompression fails.
++ union Error {
+    invalid_input
+    checksum
+    truncated
+    too_large
+    unsupported
+    io(io.IoError) $auto
+
+    + fn to_string() String $auto {
+        return match this : String {
+            .invalid_input => "invalid_input"
+            .checksum => "checksum"
+            .truncated => "truncated"
+            .too_large => "too_large"
+            .unsupported => "unsupported"
+            .io(e) => e.to_string()
+        }
+    }
+}

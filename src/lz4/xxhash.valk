@@ -1,0 +1,174 @@
+// xxHash32 checksum used by the LZ4 frame format (header, block, and content checksums).
+
+value XXH_PRIME1 (0x9E3779B1.to(u32))
+value XXH_PRIME2 (0x85EBCA77.to(u32))
+value XXH_PRIME3 (0xC2B2AE3D.to(u32))
+value XXH_PRIME4 (0x27D4EB2F.to(u32))
+value XXH_PRIME5 (0x165667B1.to(u32))
+
+fn rotl32(v: u32, r: u32) u32 $inline {
+    return (v << r) | (v >> (32 - r))
+}
+
+fn read_u32_le(data: local &[u8], off: uint) u32 $inline {
+    return data[off].to(u32)
+        | (data[off + 1].to(u32) << 8)
+        | (data[off + 2].to(u32) << 16)
+        | (data[off + 3].to(u32) << 24)
+}
+
+fn xxh_round(acc: u32, input: u32) u32 $inline {
+    let a = acc + input * XXH_PRIME2
+    a = rotl32(a, 13)
+    return a * XXH_PRIME1
+}
+
+fn xxh_avalanche(h: u32) u32 $inline {
+    let v = h ^ (h >> 15)
+    v = v * XXH_PRIME2
+    v = v ^ (v >> 13)
+    v = v * XXH_PRIME3
+    return v ^ (v >> 16)
+}
+
+/// Computes the 32-bit xxHash (`XXH32`) of `data` with the given `seed` (default `0`).
++ fn xxh32(data: local &[u8], seed: u32 (0)) u32 {
+    let len = data.length
+    let p: uint = 0
+    let h: u32 = 0
+
+    if len >= 16 {
+        let v1 = seed + XXH_PRIME1 + XXH_PRIME2
+        let v2 = seed + XXH_PRIME2
+        let v3 = seed
+        let v4 = seed - XXH_PRIME1
+        let limit = len - 16
+        while p <= limit {
+            v1 = xxh_round(v1, read_u32_le(data, p))
+            v2 = xxh_round(v2, read_u32_le(data, p + 4))
+            v3 = xxh_round(v3, read_u32_le(data, p + 8))
+            v4 = xxh_round(v4, read_u32_le(data, p + 12))
+            p += 16
+        }
+        h = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18)
+    } else {
+        h = seed + XXH_PRIME5
+    }
+
+    h += len.to(u32)
+
+    while p + 4 <= len {
+        h += read_u32_le(data, p) * XXH_PRIME3
+        h = rotl32(h, 17) * XXH_PRIME4
+        p += 4
+    }
+
+    while p < len {
+        h += data[p].to(u32) * XXH_PRIME5
+        h = rotl32(h, 11) * XXH_PRIME1
+        p += 1
+    }
+
+    return xxh_avalanche(h)
+}
+
+/// Streaming 32-bit xxHash (`XXH32`) state.
++ class XxHash32 {
+    - seed: u32 (0)
+    - total: u64 (0)
+    - v1: u32 (0)
+    - v2: u32 (0)
+    - v3: u32 (0)
+    - v4: u32 (0)
+    - mem: [u8 x 16] ({ 0... })
+    - mem_len: uint (0)
+
+    /// Creates a new streaming xxHash32 hasher with `seed` (default `0`).
+    + static fn new(seed: u32 (0)) XxHash32 {
+        let h = XxHash32 {}
+        h.reset(seed)
+        return h
+    }
+
+    /// Resets the hasher to `seed`.
+    + fn reset(seed: u32 (0)) {
+        this.seed = seed
+        this.total = 0
+        this.v1 = seed + XXH_PRIME1 + XXH_PRIME2
+        this.v2 = seed + XXH_PRIME2
+        this.v3 = seed
+        this.v4 = seed - XXH_PRIME1
+        this.mem_len = 0
+    }
+
+    /// Feeds `data` into the running hash.
+    + fn update(data: local &[u8]) {
+        let len = data.length
+        if len == 0 : return
+        this.total += len.to(u64)
+        let p: uint = 0
+
+        if this.mem_len + len < 16 {
+            each 0 .. len as i {
+                this.mem[this.mem_len + i] = data[i]
+            }
+            this.mem_len += len
+            return
+        }
+
+        if this.mem_len > 0 {
+            let need = 16 - this.mem_len
+            each 0 .. need as i {
+                this.mem[this.mem_len + i] = data[i]
+            }
+            let mbuf: local &[u8] = this.mem
+            this.v1 = xxh_round(this.v1, read_u32_le(mbuf, 0))
+            this.v2 = xxh_round(this.v2, read_u32_le(mbuf, 4))
+            this.v3 = xxh_round(this.v3, read_u32_le(mbuf, 8))
+            this.v4 = xxh_round(this.v4, read_u32_le(mbuf, 12))
+            p = need
+            this.mem_len = 0
+        }
+
+        while p + 16 <= len {
+            this.v1 = xxh_round(this.v1, read_u32_le(data, p))
+            this.v2 = xxh_round(this.v2, read_u32_le(data, p + 4))
+            this.v3 = xxh_round(this.v3, read_u32_le(data, p + 8))
+            this.v4 = xxh_round(this.v4, read_u32_le(data, p + 12))
+            p += 16
+        }
+
+        if p < len {
+            let rem = len - p
+            each 0 .. rem as i {
+                this.mem[i] = data[p + i]
+            }
+            this.mem_len = rem
+        }
+    }
+
+    /// Returns the current 32-bit digest without altering the hasher state.
+    + fn digest() u32 {
+        let h: u32 = 0
+        if this.total >= 16 {
+            h = rotl32(this.v1, 1) + rotl32(this.v2, 7) + rotl32(this.v3, 12) + rotl32(this.v4, 18)
+        } else {
+            h = this.seed + XXH_PRIME5
+        }
+        h += this.total.to(u32)
+
+        let p: uint = 0
+        let mbuf: local &[u8] = this.mem
+        while p + 4 <= this.mem_len {
+            h += read_u32_le(mbuf, p) * XXH_PRIME3
+            h = rotl32(h, 17) * XXH_PRIME4
+            p += 4
+        }
+        while p < this.mem_len {
+            h += this.mem[p].to(u32) * XXH_PRIME5
+            h = rotl32(h, 11) * XXH_PRIME1
+            p += 1
+        }
+        return xxh_avalanche(h)
+    }
+}

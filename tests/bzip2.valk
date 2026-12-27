@@ -1,0 +1,60 @@
+use compresso.bzip2
+
+test "bzip2: round-trips across levels, RLE1 runs, multi-block, and concatenation" {
+    let inputs = Array[String]{
+        "",
+        "a",
+        "banana",
+        "aaaa",          // exact RLE1 threshold (4 bytes -> run 0)
+        "aaaaa",         // 5 bytes -> run 1
+        make_rle('B', 255),
+        make_rle('B', 600),
+        make_text(200),
+        make_pseudo_random(8192)
+    }
+
+    each inputs as src {
+        let comp = bzip2.compress(src, 1)
+        let dec = bzip2.decompress(comp) !!
+        assert(dec == src)
+    }
+
+    // Multi-block at level 1 (> 100 KB)
+    let big = make_text(1600) // ~135 KB
+    let comp_big = bzip2.compress(big, 1)
+    assert(comp_big.bytes < big.bytes / 5)
+    assert((bzip2.decompress(comp_big) !!) == big)
+
+    // Concatenated .bz2 streams
+    let s1 = bzip2.compress("part one ")
+    let s2 = bzip2.compress("part two!")
+    assert((bzip2.decompress(s1 + s2) !!) == "part one part two!")
+}
+
+test "bzip2: error handling" {
+    let comp = bzip2.compress("hello bzip2 world! hello bzip2 world!")
+
+    // Bad header
+    let got_inv = false
+    bzip2.decompress("NOTBZ2") ! {
+        if E == .invalid_input : got_inv = true
+    }
+    assert(got_inv)
+
+    // Corrupted trailing CRC
+    let bad = ByteBuffer.new()
+    bad.write(comp)
+    bad.set(bad.length - 1, bad.get(bad.length - 1) ^ 0xff)
+    let got_chk = false
+    bzip2.decompress(bad) ! {
+        if E == .checksum || E == .invalid_input : got_chk = true
+    }
+    assert(got_chk)
+
+    // max_size limit
+    let got_lim = false
+    bzip2.decompress(comp, 5) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

@@ -1,0 +1,61 @@
+use compresso.lzw
+
+test "lzw: GIF (LSB) and TIFF/PDF (MSB early_change) round-trips" {
+    let inputs = Array[String]{
+        "",
+        "a",
+        "abababababababababababababa", // triggers KwKwK special case
+        make_rle('K', 8000),
+        make_text(400),                // forces multiple 4096-entry table resets
+        make_pseudo_random(10000)
+    }
+
+    let modes = Array[lzw.Options]{
+        lzw.gif_options(8),
+        lzw.tiff_options(),
+        lzw.pdf_options()
+    }
+
+    each modes as opts {
+        each inputs as src {
+            let comp = lzw.compress(src, opts) !!
+            let dec = lzw.decompress(comp, opts) !!
+            assert(dec == src)
+        }
+    }
+}
+
+test "lzw: GIF small literal widths (2..7 bits)" {
+    // 4-bit palette indices (0..15)
+    let buf = ByteBuffer.new(2048)
+    each 0 .. 2048 as i {
+        buf.write_byte(((i * 7 + (i / 13)) & 0x0f).to(u8))
+    }
+    let src = buf.into_string()
+    let opts = lzw.gif_options(4)
+    let comp = lzw.compress(src, opts) !!
+    let dec = lzw.decompress(comp, opts) !!
+    assert(dec == src)
+
+    // Out-of-range symbol throws invalid_input
+    let bad = false
+    lzw.compress("Z", lzw.gif_options(4)) ! {
+        if E == .invalid_input : bad = true
+    }
+    assert(bad)
+}
+
+test "lzw: error handling" {
+    let comp = lzw.compress(make_text(50)) !!
+    let got_lim = false
+    lzw.decompress(comp, null, 16) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+
+    let got_trunc = false
+    lzw.decompress(comp.view(0, 3)) ! {
+        if E == .truncated : got_trunc = true
+    }
+    assert(got_trunc)
+}

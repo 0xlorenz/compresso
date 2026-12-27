@@ -1,0 +1,49 @@
+// Shared deterministic test payload generators.
+
+fn make_text(repeats: uint) String {
+    let buf = ByteBuffer.new(repeats * 80)
+    let base = "The quick brown fox jumps over the lazy dog. 0123456789 Compresso Valk library!\n"
+    each 0 .. repeats as i {
+        buf.write(base)
+        buf.write_uint_ascii(i)
+        buf.write_byte('\n')
+    }
+    return buf.into_string()
+}
+
+fn make_pseudo_random(len: uint, seed: u64 (0x9e3779b97f4a7c15)) String {
+    let buf = ByteBuffer.new(len)
+    let x = seed
+    each 0 .. len as _ {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        buf.write_byte((x & 0xff).to(u8))
+    }
+    return buf.into_string()
+}
+
+fn make_rle(byte: u8, count: uint) String {
+    let buf = ByteBuffer.new(count)
+    buf.fill(byte, count)
+    return buf.into_string()
+}
+
+fn hex_decode(hex: local &[u8]) String {
+    let buf = ByteBuffer.new(hex.length / 2)
+    let i: uint = 0
+    while i + 1 < hex.length {
+        let hi = hex_nibble(hex[i])
+        let lo = hex_nibble(hex[i + 1])
+        buf.write_byte(((hi << 4) | lo).to(u8))
+        i += 2
+    }
+    return buf.into_string()
+}
+
+fn hex_nibble(c: u8) uint {
+    if c >= '0' && c <= '9' : return (c - '0').to(uint)
+    if c >= 'a' && c <= 'f' : return (c - 'a').to(uint) + 10
+    if c >= 'A' && c <= 'F' : return (c - 'A').to(uint) + 10
+    return 0
+}

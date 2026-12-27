@@ -1,0 +1,243 @@
+use valk.io
+
+// LZMA2 chunked stream encoder and decoder (used standalone, by 7z, and inside XZ containers).
+
+value LZMA2_MAX_UNCOMP_CHUNK (65536)
+value LZMA2_MAX_COMP_CHUNK (65536)
+
+/// Decodes an LZMA2 dictionary size property byte (`0..40`) into bytes.
++ fn dict_size_from_prop(prop: u8) u32 !Error {
+    let p = prop.to(u32)
+    if p > 40 : throw .invalid_input
+    if p == 40 : return 0xffffffff
+    return (2 | (p & 1)) << ((p >> 1) + 11)
+}
+
+/// Encodes a dictionary size in bytes into the smallest LZMA2 property byte (`0..40`) that fits it.
++ fn dict_size_to_prop(dict_size: u32) u8 {
+    let p: u32 = 0
+    while p < 40 {
+        let sz = (2 | (p & 1)) << ((p >> 1) + 11)
+        if sz >= dict_size : return p.to(u8)
+        p += 1
+    }
+    return 40
+}
+
+fn read_u16_be(data: local &[u8], off: uint) uint $inline {
+    return (data[off].to(uint) << 8) | data[off + 1].to(uint)
+}
+
+fn write_u16_be(out: ByteBuffer, v: uint) $inline {
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+    out.write_byte((v & 0xff).to(u8))
+}
+
+// Decodes an LZMA2 stream starting at `in_start`, returning `(bytes_consumed, bytes_produced)`.
+// Exposed as package-internal so `compresso.xz` can call it directly without extra copies.
+fn decode_lzma2_slice(data: local &[u8], in_start: uint, dict_size: u32, out: ByteBuffer, limit: uint) (uint, uint) !Error {
+    let len = data.length
+    let ip = in_start
+    let out_start = out.length
+    let cap_limit = limit > uint.$max - out_start ? uint.$max : out_start + limit
+
+    let st = get_lzma_dec_state()
+    let dict_origin = out_start
+    let need_dict_reset = true
+    let need_props = true
+
+    while true {
+        if ip >= len : throw .truncated
+        let ctrl = data[ip].to(uint)
+        ip += 1
+
+        if ctrl == 0 {
+            return (ip - in_start, out.length - out_start)
+        }
+
+        if ctrl == 1 || ctrl == 2 {
+            // Uncompressed chunk
+            if ctrl == 1 {
+                dict_origin = out.length
+                need_dict_reset = false
+            } else if need_dict_reset {
+                throw .invalid_input
+            }
+
+            if len - ip < 2 : throw .truncated
+            let usize = read_u16_be(data, ip) + 1
+            ip += 2
+            if usize > len - ip : throw .truncated
+            if usize > cap_limit - out.length : throw .too_large
+            out.write(data.view(ip, usize))
+            ip += usize
+        } else if ctrl >= 0x80 {
+            // LZMA compressed chunk
+            let mode = (ctrl >> 5) & 3
+            if mode == 3 {
+                dict_origin = out.length
+                need_dict_reset = false
+            } else if need_dict_reset {
+                throw .invalid_input
+            }
+
+            if len - ip < 4 : throw .truncated
+            let uncomp_hi = (ctrl & 0x1f) << 16
+            let uncomp_size = uncomp_hi + read_u16_be(data, ip) + 1
+            let comp_size = read_u16_be(data, ip + 2) + 1
+            ip += 4
+
+            if mode >= 2 {
+                if ip >= len : throw .truncated
+                let prop = data[ip]
+                ip += 1
+                let lc, lp, pb = decode_props(prop) !>
+                if lc + lp > 4 : throw .invalid_input
+                st.configure(lc, lp, pb)
+                st.reset()
+                need_props = false
+            } else {
+                if need_props : throw .invalid_input
+                if mode == 1 : st.reset()
+            }
+
+            if comp_size > len - ip : throw .truncated
+            if uncomp_size > cap_limit - out.length : throw .too_large
+
+            decode_lzma1_core(st, data, ip, ip + comp_size, out, dict_origin, dict_size, uncomp_size, cap_limit, true) !>
+            ip += comp_size
+        } else {
+            throw .invalid_input
+        }
+    }
+}
+
+/// Encodes `data` as an LZMA2 stream directly into `out`.
+fn encode_lzma2_into_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Error {
+    if opts.lc.to(uint) + opts.lp.to(uint) > 4 : throw .invalid_input
+    let props = encode_props(opts.lc, opts.lp, opts.pb) !>
+    let dict_size = opts.dict_size < 4096 ? 4096.to(uint) : opts.dict_size.to(uint)
+
+    if data.length == 0 {
+        out.write_byte(0)
+        return
+    }
+
+    if opts.level == 0 {
+        let off: uint = 0
+        let first = true
+        while off < data.length {
+            let take = data.length - off
+            if take > LZMA2_MAX_UNCOMP_CHUNK : take = LZMA2_MAX_UNCOMP_CHUNK
+            out.write_byte(first ? 0x01 : 0x02)
+            write_u16_be(out, take - 1)
+            out.write(data.view(off, take))
+            first = false
+            off += take
+        }
+        out.write_byte(0)
+        return
+    }
+
+    let ws = get_lzma_enc_ws()
+    ws.state.configure(opts.lc.to(uint), opts.lp.to(uint), opts.pb.to(uint))
+    ws.state.reset()
+    ws.prepare_chains(dict_size)
+
+    let chunk_buf = ByteBuffer.new(65536)
+    let off: uint = 0
+    let first = true
+    let need_props = true
+
+    // Use 48 KiB input chunks so compressed chunks reliably fit within LZMA2's 64 KiB compressed limit
+    let chunk_step: uint = 49152
+    while off < data.length {
+        let take = data.length - off
+        if take > chunk_step : take = chunk_step
+
+        // Reset LZMA1 probability state per chunk when emitting props or on first chunk,
+        // and fall back cleanly to an uncompressed chunk if compression expands data.
+        ws.state.reset()
+        chunk_buf.clear()
+        encode_lzma1_core(ws, data, 0, off, off + take, dict_size, opts.level, chunk_buf, false, false)
+
+        if chunk_buf.length < take && chunk_buf.length <= LZMA2_MAX_COMP_CHUNK {
+            let u_m1 = take - 1
+            let c_m1 = chunk_buf.length - 1
+            let mode: uint = first ? 3 : (need_props ? 2 : 1)
+            let ctrl = 0x80 | (mode << 5) | ((u_m1 >> 16) & 0x1f)
+            out.write_byte(ctrl.to(u8))
+            write_u16_be(out, u_m1 & 0xffff)
+            write_u16_be(out, c_m1)
+            if mode >= 2 {
+                out.write_byte(props)
+                need_props = false
+            }
+            out.write(chunk_buf)
+            first = false
+        } else {
+            out.write_byte(first ? 0x01 : 0x02)
+            write_u16_be(out, take - 1)
+            out.write(data.view(off, take))
+            first = false
+        }
+        off += take
+    }
+
+    // End of LZMA2 stream
+    out.write_byte(0)
+}
+
+/// Compresses `data` into a raw LZMA2 stream.
++ fn compress_lzma2(data: local &[u8], options: ?Options (null)) String !Error {
+    let opts = options ?? Options {}
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    encode_lzma2_into_buf(data, out, opts) !>
+    return out.into_string()
+}
+
+/// Compresses `data` into a raw LZMA2 stream written to `out` and returns bytes written.
++ fn compress_lzma2_into(data: local &[u8], out: io.Writer, options: ?Options (null)) uint !Error {
+    let opts = options ?? Options {}
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            encode_lzma2_into_buf(data, buf, opts) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            encode_lzma2_into_buf(data, tmp, opts) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Decompresses a raw LZMA2 stream using the given `dict_size` (default `1 MiB`).
++ fn decompress_lzma2(data: local &[u8], dict_size: u32 (1048576), max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 4 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decode_lzma2_slice(data, 0, dict_size, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a raw LZMA2 stream into `out` and returns the number of bytes written.
++ fn decompress_lzma2_into(data: local &[u8], out: io.Writer, dict_size: u32 (1048576), max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let _, produced = decode_lzma2_slice(data, 0, dict_size, buf, limit) !>
+            return produced
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 4 + 64)
+            let _, produced = decode_lzma2_slice(data, 0, dict_size, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return produced
+        }
+    }
+}

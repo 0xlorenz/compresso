@@ -1,0 +1,99 @@
+use compresso.snappy
+
+test "snappy: crc32c known test vector" {
+    assert(snappy.crc32c("123456789") == 0xE3069283)
+    assert(snappy.crc32c("") == 0)
+}
+
+test "snappy: raw block round-trips and zero-alloc _in" {
+    let inputs = Array[String]{
+        "",
+        "x",
+        "hello snappy!",
+        make_rle('A', 4096),
+        make_text(1000),
+        make_pseudo_random(12000)
+    }
+
+    each inputs as src {
+        let comp = snappy.compress(src)
+        assert(comp.bytes <= snappy.max_compressed_size(src.bytes))
+        assert((snappy.decompressed_length(comp) !!) == src.bytes)
+        assert((snappy.decompress(comp) !!) == src)
+
+        let dbuf = ByteBuffer.new()
+        let dn = snappy.decompress_into(comp, dbuf) !!
+        assert(dn == src.bytes)
+        assert(dbuf.to_string() == src)
+
+        let dspace = ByteBuffer.new(src.bytes + 1)
+        dspace.resize(src.bytes + 1)
+        let n = snappy.decompress_in(comp, dspace.view(0, dspace.length)) !!
+        assert(n == src.bytes)
+        assert(dspace.range(0, n) == src)
+    }
+}
+
+test "snappy: framed format and streaming Compressor/Decompressor" {
+    let payload = make_text(1200) + make_pseudo_random(4096) + make_rle('Q', 3000)
+    let framed = snappy.compress_framed(payload)
+    assert(framed.bytes < payload.bytes)
+    assert((snappy.decompress_framed(framed) !!) == payload)
+
+    // Streaming round-trip
+    let wire = ByteBuffer.new()
+    let enc = snappy.Compressor.new(wire)
+    let off: uint = 0
+    while off < payload.bytes {
+        let take = payload.bytes - off
+        if take > 5003 : take = 5003
+        enc.write(payload.view(off, take)) !!
+        off += take
+    }
+    enc.close() !!
+    assert((snappy.decompress_framed(wire) !!) == payload)
+
+    let dec = snappy.Decompressor.new(wire.reader())
+    let out = ByteBuffer.new()
+    let buf: [u8 x 2048] = { 0... }
+    let buf_s: local &[u8] = buf
+    while true {
+        let n = dec.read(buf) !!
+        if n == 0 : break
+        out.write(buf_s.view(0, n))
+    }
+    assert(out.to_string() == payload)
+
+    // Reset reuse
+    let wire2 = ByteBuffer.new()
+    enc.reset(wire2)
+    enc.write("snappy reused!") !!
+    enc.close() !!
+    dec.reset(wire2.reader())
+    let n2 = dec.read(buf) !!
+    let reused = ByteBuffer.new()
+    reused.write(buf_s.view(0, n2))
+    assert(reused.into_string() == "snappy reused!")
+}
+
+test "snappy: error handling" {
+    let framed = snappy.compress_framed("hello snappy framing world!")
+
+    // Corrupt checksum in framed chunk
+    let bad = ByteBuffer.new()
+    bad.write(framed)
+    bad.set(14, bad.get(14) ^ 0x55)
+    let got_chk = false
+    snappy.decompress_framed(bad) ! {
+        if E == .checksum : got_chk = true
+    }
+    assert(got_chk)
+
+    // max_size limit
+    let raw = snappy.compress(make_text(50))
+    let got_lim = false
+    snappy.decompress(raw, 20) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

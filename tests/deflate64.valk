@@ -1,0 +1,50 @@
+use compresso.deflate64
+
+test "deflate64: stored, fixed, dynamic, 64 KiB distance, and >258 match length" {
+    // Distance ~50 KiB (> 32 KiB standard DEFLATE window -> forces distance codes 30/31!)
+    let needle = "DEFLATE64_EXTENDED_WINDOW_64K_MARKER_XYZ_0123456789_ABCDEF"
+    let gap = make_pseudo_random(50000, 7777)
+    let wide_payload = needle + gap + needle
+
+    // Match length > 258 (forces Deflate64 code 285 with 16-bit extra length!)
+    let long_rle = make_rle('M', 40000)
+
+    let inputs = Array[String]{
+        "",
+        "a",
+        "hello deflate64!",
+        long_rle,
+        make_text(400),
+        make_pseudo_random(12000),
+        wide_payload
+    }
+
+    let levels: [uint x 4] = { 0, 1, 6, 9 }
+    each levels as lvl {
+        each inputs as src {
+            let comp = deflate64.compress(src, lvl)
+            let dec = deflate64.decompress(comp) !!
+            assert(dec == src)
+        }
+    }
+
+    // Confirm 40 KB RLE compresses dramatically (code 285 encodes huge runs in a few bytes)
+    let rle_comp = deflate64.compress(long_rle, 6)
+    assert(rle_comp.bytes < 64)
+}
+
+test "deflate64: _into and error handling" {
+    let src = make_text(80)
+    let cbuf = ByteBuffer.new()
+    deflate64.compress_into(src, cbuf) !!
+    let dbuf = ByteBuffer.new()
+    let dn = deflate64.decompress_into(cbuf, dbuf) !!
+    assert(dn == src.bytes)
+    assert(dbuf.to_string() == src)
+
+    let got_lim = false
+    deflate64.decompress(cbuf, 25) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

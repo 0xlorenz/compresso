@@ -1,0 +1,302 @@
+// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) tables and fast Huffman utilities.
+
+value D64_WINDOW_SIZE (65536)
+value D64_MAX_MATCH (65538)
+value D64_MAX_BITS (15)
+value D64_FAST_BITS (8)
+value D64_FAST_SIZE (256)
+
+@shared d64_len_base: [u16 x 29] ({
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 3
+})
+
+@shared d64_len_extra: [u8 x 29] ({
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 16
+})
+
+@shared d64_dist_base: [u16 x 32] ({
+    1, 2, 3, 4, 5, 7, 9, 13,
+    17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073,
+    4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153
+})
+
+@shared d64_dist_extra: [u8 x 32] ({
+    0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13, 14, 14
+})
+
+@shared d64_cl_order: [u8 x 19] ({
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+})
+
+fn len_base(code_idx: uint) uint $inline {
+    return d64_len_base[code_idx].to(uint)
+}
+
+fn len_extra(code_idx: uint) uint $inline {
+    return d64_len_extra[code_idx].to(uint)
+}
+
+fn dist_base(code: uint) uint $inline {
+    return d64_dist_base[code].to(uint)
+}
+
+fn dist_extra(code: uint) uint $inline {
+    return d64_dist_extra[code].to(uint)
+}
+
+fn cl_order(idx: uint) uint $inline {
+    return d64_cl_order[idx].to(uint)
+}
+
+fn reverse_bits(code: u32, nbits: uint) u32 $inline {
+    let v = code
+    let r: u32 = 0
+    each 0 .. nbits as _ {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    }
+    return r
+}
+
+// Canonical Huffman decoder supporting up to 288 symbols and 15-bit codes,
+// with an 8-bit O(1) fast lookup table for common short symbols.
+class HuffDecoder {
+    fast_sym: [u16 x 256] ({ 0... })
+    fast_len: [u8 x 256] ({ 0... })
+    counts: [u16 x 16] ({ 0... })
+    symbols: [u16 x 288] ({ 0... })
+    max_len: uint (0)
+    empty: bool (true)
+
+    fn build(lengths: local &[u8], allow_empty: bool) !Error {
+        each 0 .. 16 as i { this.counts[i] = 0 }
+        let n = lengths.length
+        if n > 288 : throw .invalid_input
+
+        let max_l: uint = 0
+        let nonzero: uint = 0
+        each 0 .. n as i {
+            let l = lengths[i].to(uint)
+            if l > D64_MAX_BITS : throw .invalid_input
+            if l > 0 {
+                this.counts[l] += 1
+                if l > max_l : max_l = l
+                nonzero += 1
+            }
+        }
+
+        this.max_len = max_l
+        if nonzero == 0 {
+            if !allow_empty : throw .invalid_input
+            this.empty = true
+            return
+        }
+        this.empty = false
+
+        let left: int = 1
+        each 1 .. D64_MAX_BITS as bits {
+            left = left << 1
+            left -= this.counts[bits].to(int)
+            if left < 0 : throw .invalid_input
+        }
+        if left > 0 && nonzero > 1 : throw .invalid_input
+
+        let offs: [u16 x 16] = { 0... }
+        let off: u16 = 0
+        each 1 .. D64_MAX_BITS as bits {
+            offs[bits] = off
+            off += this.counts[bits]
+        }
+
+        each 0 .. n as sym {
+            let l = lengths[sym].to(uint)
+            if l > 0 {
+                let idx = offs[l].to(uint)
+                this.symbols[idx] = sym.to(u16)
+                offs[l] += 1
+            }
+        }
+
+        // Populate 8-bit LSB-first fast table
+        each 0 .. D64_FAST_SIZE as i { this.fast_len[i] = 0 }
+        let code: u32 = 0
+        let sym_idx: uint = 0
+        each 1 .. max_l as len {
+            let cnt = this.counts[len].to(uint)
+            if len <= D64_FAST_BITS {
+                let step: uint = 1.to(uint) << len
+                each 0 .. cnt as _ {
+                    let sym = this.symbols[sym_idx]
+                    let rev = reverse_bits(code, len).to(uint)
+                    let idx = rev
+                    while idx < D64_FAST_SIZE {
+                        this.fast_sym[idx] = sym
+                        this.fast_len[idx] = len.to(u8)
+                        idx += step
+                    }
+                    code += 1
+                    sym_idx += 1
+                }
+            } else {
+                code += cnt.to(u32)
+                sym_idx += cnt
+            }
+            code = code << 1
+        }
+    }
+}
+
+fn build_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bits: uint) {
+    let n = freqs.length
+    each 0 .. n as i { out_lens[i] = 0 }
+
+    let active: [u16 x 288] = { 0... }
+    let k: uint = 0
+    each 0 .. n as i {
+        if freqs[i] > 0 {
+            active[k] = i.to(u16)
+            k += 1
+        }
+    }
+
+    if k == 0 : return
+    if k == 1 {
+        out_lens[active[0].to(uint)] = 1
+        return
+    }
+
+    let total_nodes = k * 2 - 1
+    let weight: [u64 x 576] = { 0... }
+    let parent: [i16 x 576] = { -1... }
+    let alive: [bool x 576] = { false... }
+
+    each 0 .. k as i {
+        weight[i] = freqs[active[i].to(uint)].to(u64)
+        alive[i] = true
+    }
+
+    let next_node = k
+    while next_node < total_nodes {
+        let min1: uint = 0
+        let min2: uint = 0
+        let w1: u64 = u64.$max
+        let w2: u64 = u64.$max
+        each 0 .. next_node as j {
+            if !alive[j] : continue
+            let w = weight[j]
+            if w < w1 {
+                w2 = w1
+                min2 = min1
+                w1 = w
+                min1 = j
+            } else if w < w2 {
+                w2 = w
+                min2 = j
+            }
+        }
+        alive[min1] = false
+        alive[min2] = false
+        parent[min1] = next_node.to(i16)
+        parent[min2] = next_node.to(i16)
+        weight[next_node] = w1 + w2
+        alive[next_node] = true
+        next_node += 1
+    }
+
+    let depths: [u8 x 288] = { 0... }
+    let overflow = false
+    each 0 .. k as i {
+        let d: uint = 0
+        let cur = i
+        while parent[cur] >= 0 {
+            d += 1
+            cur = parent[cur].to(uint)
+        }
+        if d > max_bits {
+            d = max_bits
+            overflow = true
+        }
+        depths[i] = d.to(u8)
+    }
+
+    if overflow {
+        let target: u64 = 1.to(u64) << max_bits.to(u64)
+        let kraft: u64 = 0
+        each 0 .. k as i {
+            kraft += 1.to(u64) << (max_bits - depths[i].to(uint)).to(u64)
+        }
+        while kraft > target {
+            let best: uint = 0
+            let best_d: u8 = 0
+            each 0 .. k as i {
+                let d = depths[i]
+                if d.to(uint) < max_bits && d > best_d {
+                    best_d = d
+                    best = i
+                }
+            }
+            let shift = (max_bits - depths[best].to(uint) - 1).to(u64)
+            depths[best] += 1
+            kraft -= 1.to(u64) << shift
+        }
+        while kraft < target {
+            let slack = target - kraft
+            let best: uint = k
+            let best_w: u64 = 0
+            each 0 .. k as i {
+                let d = depths[i].to(uint)
+                if d > 1 {
+                    let gain = 1.to(u64) << (max_bits - d).to(u64)
+                    if gain <= slack && (best == k || weight[i] > best_w) {
+                        best = i
+                        best_w = weight[i]
+                    }
+                }
+            }
+            if best == k : break
+            let gain = 1.to(u64) << (max_bits - depths[best].to(uint)).to(u64)
+            depths[best] -= 1
+            kraft += gain
+        }
+    }
+
+    each 0 .. k as i {
+        out_lens[active[i].to(uint)] = depths[i]
+    }
+}
+
+fn build_huff_codes(lens: local &[u8], out_codes: local mut &[u16], max_bits: uint) {
+    let bl_count: [u16 x 16] = { 0... }
+    each 0 .. lens.length as i {
+        let l = lens[i].to(uint)
+        if l > 0 : bl_count[l] += 1
+    }
+
+    let next_code: [u32 x 16] = { 0... }
+    let code: u32 = 0
+    each 1 .. max_bits as bits {
+        code = (code + bl_count[bits - 1].to(u32)) << 1
+        next_code[bits] = code
+    }
+
+    each 0 .. lens.length as sym {
+        let l = lens[sym].to(uint)
+        if l > 0 {
+            let c = next_code[l]
+            next_code[l] += 1
+            out_codes[sym] = reverse_bits(c, l).to(u16)
+        } else {
+            out_codes[sym] = 0
+        }
+    }
+}

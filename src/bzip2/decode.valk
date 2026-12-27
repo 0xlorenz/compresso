@@ -1,0 +1,508 @@
+use valk.io
+
+// bzip2 (.bz2) decoder with fast 9-bit Huffman lookup tables and compact u32 LF-mapping.
+
+value BZ2_MAX_ALPHA (258)
+value BZ2_MAX_CODE_LEN (20)
+value BZ2_MAX_GROUPS (6)
+value BZ2_GROUP_SIZE (50)
+value BZ2_FAST_BITS (9)
+value BZ2_FAST_SIZE (512)
+
+// Legacy bzip2 0.9 randomized block XOR table (rarely encountered, supported for completeness).
+@shared bz2_rnums: [u16 x 512] ({
+    619, 720, 127, 481, 931, 816, 813, 233, 566, 247, 985, 724, 205, 454, 863, 491,
+    741, 242, 949, 214, 733, 859, 335, 708, 621, 574, 73, 654, 730, 472, 419, 436,
+    278, 496, 867, 210, 399, 680, 480, 51, 878, 465, 811, 169, 869, 675, 611, 697,
+    867, 561, 862, 687, 507, 283, 482, 129, 807, 591, 733, 623, 150, 238, 59, 379,
+    684, 877, 625, 169, 643, 105, 170, 607, 520, 932, 727, 476, 693, 425, 174, 647,
+    73, 122, 335, 530, 442, 853, 695, 249, 445, 515, 909, 545, 703, 919, 874, 474,
+    882, 500, 594, 612, 641, 801, 220, 162, 819, 984, 589, 513, 495, 799, 161, 604,
+    958, 533, 221, 400, 386, 867, 600, 782, 382, 596, 414, 171, 516, 375, 682, 485,
+    911, 276, 98, 553, 163, 354, 666, 933, 424, 341, 533, 870, 227, 730, 475, 186,
+    263, 647, 537, 686, 600, 224, 469, 68, 770, 919, 190, 373, 294, 822, 808, 206,
+    184, 943, 795, 384, 383, 461, 404, 758, 839, 887, 715, 67, 618, 276, 204, 918,
+    873, 777, 604, 560, 951, 160, 578, 722, 79, 804, 96, 409, 713, 940, 652, 934,
+    970, 447, 318, 353, 859, 672, 112, 785, 645, 863, 803, 350, 139, 93, 354, 99,
+    820, 908, 609, 772, 154, 274, 580, 184, 79, 626, 630, 742, 653, 282, 762, 623,
+    680, 81, 927, 626, 789, 125, 411, 521, 938, 300, 821, 78, 343, 175, 128, 250,
+    170, 774, 972, 275, 999, 639, 495, 78, 352, 126, 857, 956, 358, 619, 580, 124,
+    737, 594, 701, 612, 669, 112, 134, 694, 363, 992, 809, 743, 168, 974, 944, 375,
+    748, 52, 600, 747, 642, 182, 862, 81, 344, 805, 988, 739, 511, 655, 814, 334,
+    249, 515, 897, 955, 664, 981, 649, 113, 974, 459, 893, 228, 433, 837, 553, 268,
+    926, 240, 102, 654, 459, 51, 686, 754, 806, 760, 493, 403, 415, 394, 687, 700,
+    946, 670, 656, 610, 738, 392, 760, 799, 887, 653, 978, 321, 576, 617, 626, 502,
+    894, 679, 243, 440, 680, 879, 194, 572, 640, 724, 926, 56, 204, 700, 707, 151,
+    457, 449, 797, 195, 791, 558, 661, 256, 211, 472, 99, 834, 169, 869, 675, 611,
+    697, 867, 561, 862, 687, 507, 283, 482, 129, 807, 591, 733, 623, 150, 238, 59,
+    379, 684, 877, 625, 169, 643, 105, 170, 607, 520, 932, 727, 476, 693, 425, 174,
+    647, 73, 122, 335, 530, 442, 853, 695, 249, 445, 515, 909, 545, 703, 919, 874,
+    474, 882, 500, 594, 612, 641, 801, 220, 162, 819, 984, 589, 513, 495, 799, 161,
+    604, 958, 533, 221, 400, 386, 867, 600, 782, 382, 596, 414, 171, 516, 375, 682,
+    485, 911, 276, 98, 553, 163, 354, 666, 933, 424, 341, 533, 870, 227, 730, 475,
+    186, 263, 647, 537, 686, 600, 224, 469, 68, 770, 919, 190, 373, 294, 822, 808,
+    206, 184, 943, 795, 384, 383, 461, 404, 758, 839, 887, 715, 67, 618, 276, 204,
+    918, 873, 777, 604, 560, 951, 160, 578, 722, 79, 804, 96, 409, 713, 940, 652
+})
+
+local struct Bz2BitReader {
+    data: local &[u8]
+    pos: uint (0)
+    bits: u64 (0)
+    nbits: uint (0)
+}
+
+fn br_refill(br: local mut &Bz2BitReader, need: uint) !Error {
+    while br.*.nbits < need {
+        if br.*.pos >= br.*.data.length : throw .truncated
+        br.*.bits = (br.*.bits << 8) | br.*.data[br.*.pos].to(u64)
+        br.*.pos += 1
+        br.*.nbits += 8
+    }
+}
+
+fn br_read_bits(br: local mut &Bz2BitReader, n: uint) u64 !Error {
+    if n == 0 : return 0
+    if br.*.nbits < n : br_refill(br, n) !>
+    br.*.nbits -= n
+    let mask = (1.to(u64) << n.to(u64)) - 1
+    return (br.*.bits >> br.*.nbits.to(u64)) & mask
+}
+
+fn br_read_bit(br: local mut &Bz2BitReader) uint !Error {
+    if br.*.nbits == 0 : br_refill(br, 1) !>
+    br.*.nbits -= 1
+    return ((br.*.bits >> br.*.nbits.to(u64)) & 1).to(uint)
+}
+
+fn br_align_byte(br: local mut &Bz2BitReader) {
+    let rem = br.*.nbits & 7
+    br.*.nbits -= rem
+}
+
+// MSB-first canonical Huffman table with 9-bit O(1) lookup table + slow path for 10..20 bits.
+class Bz2HuffTable {
+    fast_sym: [u16 x 512] ({ 0... })
+    fast_len: [u8 x 512] ({ 0... })
+    limit: [i32 x 22] ({ 0... })
+    base: [i32 x 22] ({ 0... })
+    perm: [u16 x 258] ({ 0... })
+    min_len: uint (1)
+    max_len: uint (1)
+
+    fn build(lens: local &[u8], alpha_size: uint) !Error {
+        let min_l: uint = 21
+        let max_l: uint = 0
+        each 0 .. alpha_size as i {
+            let l = lens[i].to(uint)
+            if l < 1 || l > BZ2_MAX_CODE_LEN : throw .invalid_input
+            if l < min_l : min_l = l
+            if l > max_l : max_l = l
+        }
+        this.min_len = min_l
+        this.max_len = max_l
+
+        let pp: uint = 0
+        each min_l .. (max_l - min_l + 1) as len {
+            each 0 .. alpha_size as sym {
+                if lens[sym].to(uint) == len {
+                    this.perm[pp] = sym.to(u16)
+                    pp += 1
+                }
+            }
+        }
+
+        each 0 .. 22 as i {
+            this.base[i] = 0
+            this.limit[i] = 0
+        }
+
+        each 0 .. alpha_size as i {
+            this.base[lens[i].to(uint) + 1] += 1
+        }
+        each 1 .. 21 as i {
+            this.base[i] += this.base[i - 1]
+        }
+
+        let vec: i32 = 0
+        each min_l .. (max_l - min_l + 1) as i {
+            vec += this.base[i + 1] - this.base[i]
+            this.limit[i] = vec - 1
+            vec = vec << 1
+        }
+        each (min_l + 1) .. (max_l - min_l) as i {
+            this.base[i] = ((this.limit[i - 1] + 1) << 1) - this.base[i]
+        }
+        // Check that codes don't overflow 2^max_l (vec was shifted once more after max_l)
+        if vec > (2 << max_l).to(i32) : throw .invalid_input
+
+        // Populate 9-bit fast lookup table
+        each 0 .. BZ2_FAST_SIZE as i {
+            this.fast_len[i] = 0
+        }
+        let code: uint = 0
+        let perm_idx: uint = 0
+        each min_l .. (max_l - min_l + 1) as len {
+            let count = (this.limit[len] + 1 - code.to(i32)).to(uint)
+            if len <= BZ2_FAST_BITS {
+                let shift = BZ2_FAST_BITS - len
+                let fill = 1.to(uint) << shift
+                each 0 .. count as _ {
+                    let sym = this.perm[perm_idx]
+                    let base_idx = code << shift
+                    each 0 .. fill as f {
+                        this.fast_sym[base_idx + f] = sym
+                        this.fast_len[base_idx + f] = len.to(u8)
+                    }
+                    code += 1
+                    perm_idx += 1
+                }
+            } else {
+                code += count
+                perm_idx += count
+            }
+            code = code << 1
+        }
+    }
+}
+
+fn bz2_decode_sym(br: local mut &Bz2BitReader, tbl: Bz2HuffTable) uint !Error {
+    // Fast path: peek 9 bits when available
+    if br.*.nbits < BZ2_FAST_BITS {
+        while br.*.nbits < BZ2_FAST_BITS && br.*.pos < br.*.data.length {
+            br.*.bits = (br.*.bits << 8) | br.*.data[br.*.pos].to(u64)
+            br.*.pos += 1
+            br.*.nbits += 8
+        }
+    }
+
+    if br.*.nbits >= BZ2_FAST_BITS {
+        let peek = ((br.*.bits >> (br.*.nbits - BZ2_FAST_BITS).to(u64)) & (BZ2_FAST_SIZE - 1).to(u64)).to(uint)
+        let flen = tbl.fast_len[peek].to(uint)
+        if flen > 0 {
+            br.*.nbits -= flen
+            return tbl.fast_sym[peek].to(uint)
+        }
+    }
+
+    // Slow path: bit-by-bit canonical decode
+    let zn = tbl.min_len
+    let zvec = (br_read_bits(br, zn) !>).to(i32)
+    while zvec > tbl.limit[zn] {
+        zn += 1
+        if zn > tbl.max_len : throw .invalid_input
+        let bit = br_read_bit(br) !>
+        zvec = (zvec << 1) | bit.to(i32)
+    }
+    let idx = zvec - tbl.base[zn]
+    if idx < 0 || idx >= BZ2_MAX_ALPHA : throw .invalid_input
+    return tbl.perm[idx.to(uint)].to(uint)
+}
+
+// Reusable per-thread decoder scratch to avoid reallocating the 3.6 MB BWT table across calls.
+class Bz2DecState {
+    tt: Array[u32] (.{})
+    tables: Array[Bz2HuffTable] (.{})
+    selectors: Array[u8] (.{})
+
+    static fn new() Bz2DecState {
+        let tables = Array[Bz2HuffTable].new(BZ2_MAX_GROUPS)
+        each 0 .. BZ2_MAX_GROUPS as _ { tables.append(Bz2HuffTable {}) }
+        return Bz2DecState {
+            tt: Array[u32].new(0)
+            tables: tables
+            selectors: Array[u8].new(0)
+        }
+    }
+}
+
+global thread_bz2_dec: ?Bz2DecState (null)
+
+fn get_bz2_dec() Bz2DecState {
+    let st = thread_bz2_dec
+    if isset(st) : return st
+    let made = Bz2DecState.new()
+    thread_bz2_dec = made
+    return made
+}
+
+fn decompress_bz2_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+    bz2_crc_once.call(fn() => bz2_crc_init())
+
+    let br = Bz2BitReader { data: data }
+    let st = get_bz2_dec()
+    let out_start = out.length
+    let streams: uint = 0
+
+    while true {
+        // Check if another concatenated stream starts
+        if br.nbits < 8 && br.pos >= data.length {
+            if streams == 0 : throw .truncated
+            return
+        }
+
+        // Stream header: "BZh" + level '1'..'9'
+        let b0 = (br_read_bits(&br, 8) !>).to(u8)
+        let b1 = (br_read_bits(&br, 8) !>).to(u8)
+        let b2 = (br_read_bits(&br, 8) !>).to(u8)
+        let b3 = (br_read_bits(&br, 8) !>).to(u8)
+        if b0 != 'B' || b1 != 'Z' || b2 != 'h' : throw .invalid_input
+        if b3 < '1' || b3 > '9' : throw .invalid_input
+
+        let block_size = (b3 - '0').to(uint) * 100_000
+        streams += 1
+        let combined_crc: u32 = 0
+
+        while true {
+            let magic_hi = br_read_bits(&br, 24) !>
+            let magic_lo = br_read_bits(&br, 24) !>
+
+            if magic_hi == 0x177245 && magic_lo == 0x385090 {
+                // End of stream
+                let expected_crc = (br_read_bits(&br, 32) !>).to(u32)
+                if expected_crc != combined_crc : throw .checksum
+                br_align_byte(&br)
+                break
+            }
+
+            if magic_hi != 0x314159 || magic_lo != 0x265359 {
+                throw .invalid_input
+            }
+
+            let expected_block_crc = (br_read_bits(&br, 32) !>).to(u32)
+            let randomised = (br_read_bit(&br) !>) != 0
+            let orig_ptr = (br_read_bits(&br, 24) !>).to(uint)
+
+            // Decode symbol bitmap
+            let seq_to_unseq: [u8 x 256] = { 0... }
+            let n_in_use: uint = 0
+            let in_use16 = br_read_bits(&br, 16) !>
+            each 0 .. 16 as i {
+                if ((in_use16 >> (15 - i).to(u64)) & 1) != 0 {
+                    let sub = br_read_bits(&br, 16) !>
+                    each 0 .. 16 as j {
+                        if ((sub >> (15 - j).to(u64)) & 1) != 0 {
+                            seq_to_unseq[n_in_use] = (i * 16 + j).to(u8)
+                            n_in_use += 1
+                        }
+                    }
+                }
+            }
+            if n_in_use == 0 : throw .invalid_input
+
+            let alpha_size = n_in_use + 2
+            let eob = n_in_use + 1
+
+            let n_groups = (br_read_bits(&br, 3) !>).to(uint)
+            if n_groups < 2 || n_groups > BZ2_MAX_GROUPS : throw .invalid_input
+
+            let n_selectors = (br_read_bits(&br, 15) !>).to(uint)
+            if n_selectors == 0 : throw .invalid_input
+
+            // Decode MTF selectors
+            st.selectors.clear()
+            st.selectors.reserve(n_selectors)
+            let sel_mtf: [u8 x 6] = { 0, 1, 2, 3, 4, 5 }
+            each 0 .. n_selectors as _ {
+                let j: uint = 0
+                while (br_read_bit(&br) !>) != 0 {
+                    j += 1
+                    if j >= n_groups : throw .invalid_input
+                }
+                let g = sel_mtf[j]
+                let k = j
+                while k > 0 {
+                    sel_mtf[k] = sel_mtf[k - 1]
+                    k -= 1
+                }
+                sel_mtf[0] = g
+                st.selectors.append(g)
+            }
+
+            // Decode Huffman code length tables
+            let lens: [u8 x 258] = { 0... }
+            each 0 .. n_groups as t {
+                let curr = (br_read_bits(&br, 5) !>).to(int)
+                each 0 .. alpha_size as s {
+                    while true {
+                        if curr < 1 || curr > BZ2_MAX_CODE_LEN : throw .invalid_input
+                        let bit = br_read_bit(&br) !>
+                        if bit == 0 : break
+                        let dir = br_read_bit(&br) !>
+                        if dir == 0 : curr += 1
+                        else : curr -= 1
+                    }
+                    lens[s] = curr.to(u8)
+                }
+                st.tables[t].build(lens, alpha_size) !>
+            }
+
+            // Decode MTF + RLE2 symbols into BWT column (stored temporarily in low byte of st.tt)
+            let mtf: [u8 x 256] = { 0... }
+            each 0 .. n_in_use as i { mtf[i] = seq_to_unseq[i] }
+
+            let cftab: [u32 x 257] = { 0... }
+            st.tt.clear()
+
+            let group_no: uint = 0
+            let group_pos: uint = 0
+            let cur_tbl = st.tables[st.selectors[0].to(uint)]
+
+            let nblock: uint = 0
+            let sym = bz2_decode_sym(&br, cur_tbl) !>
+            group_pos = 1
+
+            while sym != eob {
+                if sym == 0 || sym == 1 {
+                    // RUNA / RUNB bijective base-2 zero run
+                    let run: uint = 0
+                    let power: uint = 0
+                    while sym == 0 || sym == 1 {
+                        if power >= 24 : throw .invalid_input
+                        run += (sym == 0 ? 1 : 2) << power
+                        power += 1
+                        if group_pos == BZ2_GROUP_SIZE {
+                            group_pos = 0
+                            group_no += 1
+                            if group_no >= n_selectors : throw .invalid_input
+                            cur_tbl = st.tables[st.selectors[group_no].to(uint)]
+                        }
+                        group_pos += 1
+                        sym = bz2_decode_sym(&br, cur_tbl) !>
+                    }
+                    if run > block_size - nblock : throw .invalid_input
+                    let ch = mtf[0]
+                    cftab[ch.to(uint) + 1] += run.to(u32)
+                    let ch_u32 = ch.to(u32)
+                    st.tt.reserve(run)
+                    each 0 .. run as _ {
+                        st.tt.append(ch_u32)
+                    }
+                    nblock += run
+                } else {
+                    if nblock >= block_size : throw .invalid_input
+                    let idx = sym - 1
+                    if idx >= n_in_use : throw .invalid_input
+                    let ch = mtf[idx]
+                    // Move-to-front
+                    let k = idx
+                    while k > 0 {
+                        mtf[k] = mtf[k - 1]
+                        k -= 1
+                    }
+                    mtf[0] = ch
+                    cftab[ch.to(uint) + 1] += 1
+                    st.tt.append(ch.to(u32))
+                    nblock += 1
+
+                    if group_pos == BZ2_GROUP_SIZE {
+                        group_pos = 0
+                        group_no += 1
+                        if group_no >= n_selectors : throw .invalid_input
+                        cur_tbl = st.tables[st.selectors[group_no].to(uint)]
+                    }
+                    group_pos += 1
+                    sym = bz2_decode_sym(&br, cur_tbl) !>
+                }
+            }
+
+            if orig_ptr >= nblock : throw .invalid_input
+
+            // Prefix sums for LF-mapping
+            each 1 .. 256 as i {
+                cftab[i] += cftab[i - 1]
+            }
+
+            // Build compact LF-mapping in place: upper 24 bits = next index, low 8 bits = byte
+            each 0 .. nblock as i {
+                let ch = (st.tt[i] & 0xff).to(uint)
+                let pos = cftab[ch].to(uint)
+                cftab[ch] += 1
+                st.tt[pos] = st.tt[pos] | (i.to(u32) << 8)
+            }
+
+            // Inverse BWT + Inverse RLE1 + block CRC-32
+            let t_pos = st.tt[orig_ptr]
+            let block_crc: u32 = 0xffffffff
+            let prev_byte: int = -1
+            let run_len: uint = 0
+            let r_n_to_go: uint = 0
+            let r_t_pos: uint = 0
+
+            let remaining = nblock
+            while remaining > 0 {
+                t_pos = st.tt[(t_pos >> 8).to(uint)]
+                let b = (t_pos & 0xff).to(u8)
+                remaining -= 1
+
+                if randomised {
+                    if r_n_to_go == 0 {
+                        r_n_to_go = bz2_rnums[r_t_pos].to(uint)
+                        r_t_pos = (r_t_pos + 1) & 511
+                    }
+                    r_n_to_go -= 1
+                    if r_n_to_go == 1 : b = b ^ 1
+                }
+
+                if run_len == 4 {
+                    let count = b.to(uint)
+                    if count > limit - (out.length - out_start) : throw .too_large
+                    let rep_b = prev_byte.to(u8)
+                    if count > 0 {
+                        out.fill(rep_b, count)
+                        each 0 .. count as _ {
+                            block_crc = bz2_crc_update(block_crc, rep_b)
+                        }
+                    }
+                    prev_byte = -1
+                    run_len = 0
+                } else {
+                    if out.length - out_start >= limit : throw .too_large
+                    out.write_byte(b)
+                    block_crc = bz2_crc_update(block_crc, b)
+                    if b.to(int) == prev_byte {
+                        run_len += 1
+                    } else {
+                        prev_byte = b.to(int)
+                        run_len = 1
+                    }
+                }
+            }
+
+            block_crc = block_crc ^ 0xffffffff
+            if block_crc != expected_block_crc : throw .checksum
+            combined_crc = ((combined_crc << 1) | (combined_crc >> 31)) ^ block_crc
+        }
+    }
+}
+
+/// Decompresses a bzip2 (`.bz2`) stream (including concatenated streams).
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 4 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_bz2_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a bzip2 (`.bz2`) stream into `out` and returns the number of bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            decompress_bz2_buf(data, buf, limit) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 4 + 64)
+            decompress_bz2_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}

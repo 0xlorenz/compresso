@@ -1,0 +1,375 @@
+use valk.io
+use valk.mem
+
+// Snappy Framing Format (https://github.com/google/snappy/blob/main/framing_format.txt)
+
+value SNAPPY_FRAME_CHUNK_MAX (65536)
+
+fn write_stream_ident(out: ByteBuffer) {
+    out.write_byte(0xff)
+    out.write_byte(0x06)
+    out.write_byte(0x00)
+    out.write_byte(0x00)
+    out.write("sNaPpY")
+}
+
+fn write_u24_le(out: ByteBuffer, v: uint) {
+    out.write_byte((v & 0xff).to(u8))
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+    out.write_byte(((v >> 16) & 0xff).to(u8))
+}
+
+fn write_u32_le(out: ByteBuffer, v: u32) {
+    out.write_byte((v & 0xff).to(u8))
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+    out.write_byte(((v >> 16) & 0xff).to(u8))
+    out.write_byte(((v >> 24) & 0xff).to(u8))
+}
+
+fn write_framed_chunk(raw: local &[u8], out: ByteBuffer, tmp: ByteBuffer) {
+    if raw.length == 0 : return
+    let crc = masked_crc32c(raw)
+    tmp.clear()
+    compress_block_buf(raw, tmp)
+
+    // Per framing spec, emit compressed only if it saves at least 12.5%
+    if tmp.length <= raw.length - (raw.length / 8) {
+        out.write_byte(0x00)
+        write_u24_le(out, tmp.length + 4)
+        write_u32_le(out, crc)
+        out.write(tmp)
+    } else {
+        out.write_byte(0x01)
+        write_u24_le(out, raw.length + 4)
+        write_u32_le(out, crc)
+        out.write(raw)
+    }
+}
+
+fn compress_framed_buf(data: local &[u8], out: ByteBuffer) {
+    write_stream_ident(out)
+    let tmp = ByteBuffer.new(4096)
+    let off: uint = 0
+    while off < data.length {
+        let take = data.length - off
+        if take > SNAPPY_FRAME_CHUNK_MAX : take = SNAPPY_FRAME_CHUNK_MAX
+        write_framed_chunk(data.view(off, take), out, tmp)
+        off += take
+    }
+}
+
+fn is_stream_ident_payload(s: local &[u8]) bool {
+    if s.length != 6 : return false
+    return s[0] == 's' && s[1] == 'N' && s[2] == 'a' && s[3] == 'P' && s[4] == 'p' && s[5] == 'Y'
+}
+
+fn decompress_framed_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+    let len = data.length
+    if len < 10 : throw .truncated
+
+    let ip: uint = 0
+    let seen_ident = false
+    let produced: uint = 0
+    let chunk_out = ByteBuffer.new(4096)
+
+    while ip < len {
+        if len - ip < 4 : throw .truncated
+        let ctype = data[ip]
+        let clen = data[ip + 1].to(uint)
+            | (data[ip + 2].to(uint) << 8)
+            | (data[ip + 3].to(uint) << 16)
+        ip += 4
+
+        if clen > len - ip : throw .truncated
+        let payload = data.view(ip, clen)
+        ip += clen
+
+        if !seen_ident {
+            if ctype != 0xff || !is_stream_ident_payload(payload) : throw .invalid_input
+            seen_ident = true
+            continue
+        }
+
+        if ctype == 0xff {
+            if !is_stream_ident_payload(payload) : throw .invalid_input
+        } else if ctype == 0x00 {
+            if clen < 4 : throw .invalid_input
+            let expected_crc = read_u32_le(payload, 0)
+            let rem_limit = limit - produced
+            let chunk_limit = rem_limit < SNAPPY_FRAME_CHUNK_MAX ? rem_limit : SNAPPY_FRAME_CHUNK_MAX
+            chunk_out.clear()
+            let n = decompress_block_buf(payload.view(4, clen - 4), chunk_out, chunk_limit) !>
+            if masked_crc32c(chunk_out) != expected_crc : throw .checksum
+            out.write(chunk_out)
+            produced += n
+        } else if ctype == 0x01 {
+            if clen < 4 : throw .invalid_input
+            let raw_len = clen - 4
+            if raw_len > SNAPPY_FRAME_CHUNK_MAX : throw .invalid_input
+            if raw_len > limit - produced : throw .too_large
+            let expected_crc = read_u32_le(payload, 0)
+            let raw = payload.view(4, raw_len)
+            if masked_crc32c(raw) != expected_crc : throw .checksum
+            out.write(raw)
+            produced += raw_len
+        } else if ctype == 0xfe || (ctype >= 0x80 && ctype <= 0xfd) {
+            // Padding or reserved skippable chunk
+        } else {
+            // 0x02..0x7f: reserved unskippable chunk
+            throw .unsupported
+        }
+    }
+}
+
+/// Compresses `data` into the Snappy framing format (`.sz`).
++ fn compress_framed(data: local &[u8]) String {
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_framed_buf(data, out)
+    return out.into_string()
+}
+
+/// Compresses `data` into the Snappy framing format written to `out` and returns bytes written.
++ fn compress_framed_into(data: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_framed_buf(data, buf)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_framed_buf(data, tmp)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Decompresses a Snappy framed stream (`.sz`).
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress_framed(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 3 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_framed_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a Snappy framed stream into `out` and returns the number of bytes written.
++ fn decompress_framed_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            decompress_framed_buf(data, buf, limit) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 3 + 64)
+            decompress_framed_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Streaming Snappy framed compressor implementing `io.Writer`.
+///
+/// Call `close()` after the last `write()` to flush buffered bytes.
++ class Compressor is io.Writer {
+    - out: io.Writer
+    - pending: ByteBuffer
+    - scratch: ByteBuffer
+    - out_buf: ByteBuffer
+    - started: bool (false)
+    - closed: bool (false)
+
+    /// Creates a new streaming Snappy framed compressor writing to `out`.
+    + static fn new(out: io.Writer) Compressor {
+        return Compressor {
+            out: out
+            pending: ByteBuffer.new(4096)
+            scratch: ByteBuffer.new(4096)
+            out_buf: ByteBuffer.new(4096)
+        }
+    }
+
+    /// Resets the compressor to write a new Snappy framed stream to `out`, reusing internal buffers.
+    + fn reset(out: io.Writer) {
+        this.out = out
+        this.pending.clear()
+        this.scratch.clear()
+        this.out_buf.clear()
+        this.started = false
+        this.closed = false
+    }
+
+    fn ensure_started() !io.IoError {
+        if this.started : return
+        this.started = true
+        this.out_buf.clear()
+        write_stream_ident(this.out_buf)
+        io.write_all(this.out, this.out_buf) !>
+    }
+
+    fn flush_chunk() !io.IoError {
+        if this.pending.length == 0 : return
+        this.ensure_started() !>
+        this.out_buf.clear()
+        write_framed_chunk(this.pending, this.out_buf, this.scratch)
+        io.write_all(this.out, this.out_buf) !>
+        this.pending.clear()
+    }
+
+    /// Writes `data` to the Snappy framed stream and returns `data.length`.
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.closed : throw .closed
+        if data.length == 0 : return 0
+        this.ensure_started() !>
+
+        let off: uint = 0
+        while off < data.length {
+            let space = SNAPPY_FRAME_CHUNK_MAX - this.pending.length
+            let take = data.length - off
+            if take > space : take = space
+            this.pending.write(data.view(off, take))
+            off += take
+            if this.pending.length == SNAPPY_FRAME_CHUNK_MAX {
+                this.flush_chunk() !>
+            }
+        }
+        return data.length
+    }
+
+    /// Flushes any remaining buffered data.
+    + fn close() !io.IoError {
+        if this.closed : return
+        this.ensure_started() !>
+        this.flush_chunk() !>
+        this.closed = true
+    }
+}
+
+/// Streaming Snappy framed decompressor implementing `io.Reader`.
++ class Decompressor is io.Reader {
+    - source: io.Reader
+    - raw_chunk: ByteBuffer
+    - decoded: ByteBuffer
+    - pos: uint (0)
+    - seen_ident: bool (false)
+    - eof: bool (false)
+
+    /// Creates a new streaming Snappy framed decompressor reading from `source`.
+    + static fn new(source: io.Reader) Decompressor {
+        return Decompressor {
+            source: source
+            raw_chunk: ByteBuffer.new(4096)
+            decoded: ByteBuffer.new(4096)
+        }
+    }
+
+    /// Resets the decompressor to read a new stream from `source`, reusing internal buffers.
+    + fn reset(source: io.Reader) {
+        this.source = source
+        this.raw_chunk.clear()
+        this.decoded.clear()
+        this.pos = 0
+        this.seen_ident = false
+        this.eof = false
+    }
+
+    fn read_exact(dst: local mut &[u8], allow_eof_at_start: bool) bool !io.IoError {
+        let got: uint = 0
+        while got < dst.length {
+            let n = this.source.read(dst.view(got, dst.length - got)) ! {
+                if E == .closed : break
+                throw E
+            }
+            if n == 0 : break
+            got += n
+        }
+        if got == 0 && allow_eof_at_start : return false
+        if got < dst.length : throw .read
+        return true
+    }
+
+    fn read_next_chunk() bool !io.IoError {
+        let hdr: [u8 x 4] = { 0... }
+        while true {
+            let has = this.read_exact(hdr, this.seen_ident) !>
+            if !has {
+                this.eof = true
+                return false
+            }
+            let ctype = hdr[0]
+            let clen = hdr[1].to(uint) | (hdr[2].to(uint) << 8) | (hdr[3].to(uint) << 16)
+
+            this.raw_chunk.clear()
+            if clen > 0 {
+                // Read chunk payload
+                let rem = clen
+                let tmp: [u8 x 4096] = { 0... }
+                let tmp_s: local mut &[u8] = tmp
+                while rem > 0 {
+                    let want = rem < 4096 ? rem : 4096
+                    let ok = this.read_exact(tmp_s.view(0, want), false) !>
+                    if !ok : throw .read
+                    this.raw_chunk.write(tmp_s.view(0, want))
+                    rem -= want
+                }
+            }
+
+            if !this.seen_ident {
+                if ctype != 0xff || !is_stream_ident_payload(this.raw_chunk) : throw .read
+                this.seen_ident = true
+                continue
+            }
+
+            if ctype == 0xff {
+                if !is_stream_ident_payload(this.raw_chunk) : throw .read
+                continue
+            } else if ctype == 0x00 {
+                if clen < 4 : throw .read
+                let expected_crc = read_u32_le(this.raw_chunk, 0)
+                this.decoded.clear()
+                this.pos = 0
+                decompress_block_buf(this.raw_chunk.view(4, clen - 4), this.decoded, SNAPPY_FRAME_CHUNK_MAX) ! throw .read
+                if masked_crc32c(this.decoded) != expected_crc : throw .read
+                if this.decoded.length > 0 : return true
+            } else if ctype == 0x01 {
+                if clen < 4 : throw .read
+                let raw_len = clen - 4
+                if raw_len > SNAPPY_FRAME_CHUNK_MAX : throw .read
+                let expected_crc = read_u32_le(this.raw_chunk, 0)
+                let payload = this.raw_chunk.view(4, raw_len)
+                if masked_crc32c(payload) != expected_crc : throw .read
+                this.decoded.clear()
+                this.pos = 0
+                this.decoded.write(payload)
+                if this.decoded.length > 0 : return true
+            } else if ctype == 0xfe || (ctype >= 0x80 && ctype <= 0xfd) {
+                continue
+            } else {
+                throw .read
+            }
+        }
+    }
+
+    /// Reads decompressed bytes into `buf`, returning `0` at end of stream.
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if buf.length == 0 : return 0
+        while this.pos >= this.decoded.length {
+            if this.eof : return 0
+            let ok = this.read_next_chunk() !>
+            if !ok : return 0
+        }
+        let avail = this.decoded.length - this.pos
+        let n = buf.length < avail ? buf.length : avail
+        mem.copy(this.decoded.view(this.pos, n), buf.view(0, n))
+        this.pos += n
+        return n
+    }
+}

@@ -1,0 +1,51 @@
+use compresso.lzma
+
+test "lzma: .lzma alone, raw LZMA1, and LZMA2 round-trips" {
+    let inputs = Array[String]{
+        "",
+        "a",
+        "hello lzma world!",
+        make_rle('L', 8000),
+        make_text(300),
+        make_pseudo_random(6000)
+    }
+
+    each inputs as src {
+        // .lzma alone format
+        let alone = lzma.compress(src) !!
+        assert((lzma.decompress(alone) !!) == src)
+
+        // Raw LZMA1 with EOPM
+        let opts = lzma.Options { lc: 3, lp: 0, pb: 2, dict_size: 65536, level: 2 }
+        let raw = lzma.compress_raw(src, opts) !!
+        assert((lzma.decompress_raw(raw, 0x5d, 65536, null) !!) == src)
+
+        // LZMA2 stream (both compressed and level 0 uncompressed)
+        let l2 = lzma.compress_lzma2(src, opts) !!
+        assert((lzma.decompress_lzma2(l2, 65536) !!) == src)
+
+        let l2_store = lzma.compress_lzma2(src, lzma.Options { level: 0 }) !!
+        assert((lzma.decompress_lzma2(l2_store, 65536) !!) == src)
+    }
+
+    // Multi-chunk LZMA2 (> 100 KB)
+    let big = make_text(1500)
+    let big_l2 = lzma.compress_lzma2(big) !!
+    assert(big_l2.bytes < big.bytes / 5)
+    assert((lzma.decompress_lzma2(big_l2) !!) == big)
+}
+
+test "lzma: dict_size property encoding and error handling" {
+    assert((lzma.dict_size_from_prop(0) !!) == 4096)
+    assert((lzma.dict_size_from_prop(1) !!) == 6144)
+    assert((lzma.dict_size_from_prop(16) !!) == 1048576)
+    assert((lzma.dict_size_from_prop(40) !!) == 0xffffffff)
+    assert(lzma.dict_size_to_prop(1048576) == 16)
+
+    let comp = lzma.compress(make_text(30)) !!
+    let got_lim = false
+    lzma.decompress(comp, 10) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

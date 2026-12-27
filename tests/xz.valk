@@ -1,0 +1,56 @@
+use compresso.xz
+
+test "xz: crc64 ECMA-182 known test vector" {
+    assert(xz.crc64("123456789") == 0x995DC9BBDF1939FA.to(u64))
+    assert(xz.crc64("") == 0)
+}
+
+test "xz: round-trips across all check types and concatenated streams" {
+    let payload = make_text(400)
+    let checks = Array[xz.Check]{
+        xz.Check.none,
+        xz.Check.crc32,
+        xz.Check.crc64,
+        xz.Check.sha256
+    }
+
+    each checks as chk {
+        let opts = xz.Options { check: chk, dict_size: 65536, level: 2 }
+        let comp = xz.compress(payload, opts) !!
+        assert(comp.bytes < payload.bytes / 5)
+        assert((xz.decompress(comp) !!) == payload)
+    }
+
+    // Empty input
+    let empty_xz = xz.compress("") !!
+    assert((xz.decompress(empty_xz) !!) == "")
+
+    // Concatenated streams with 4-byte stream padding
+    let s1 = xz.compress("hello ") !!
+    let s2 = xz.compress("xz world!") !!
+    let concat = ByteBuffer.new()
+    concat.write(s1)
+    concat.fill(0, 4)
+    concat.write(s2)
+    assert((xz.decompress(concat) !!) == "hello xz world!")
+}
+
+test "xz: error handling" {
+    let comp = xz.compress("integrity check test payload!", xz.Options { check: xz.Check.sha256 }) !!
+
+    // Corrupt a byte in the SHA-256 check (right before index+footer)
+    let bad_hdr = ByteBuffer.new()
+    bad_hdr.write(comp)
+    bad_hdr.set(8, bad_hdr.get(8) ^ 0xff)
+    let got_chk = false
+    xz.decompress(bad_hdr) ! {
+        if E == .checksum : got_chk = true
+    }
+    assert(got_chk)
+
+    let got_lim = false
+    xz.decompress(comp, 5) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

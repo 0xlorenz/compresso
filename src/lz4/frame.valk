@@ -1,0 +1,649 @@
+use valk.io
+use valk.mem
+
+// LZ4 Frame Format (v1.6.4)
+
+value LZ4_FRAME_MAGIC (0x184D2204.to(u32))
+value LZ4_SKIPPABLE_MIN (0x184D2A50.to(u32))
+value LZ4_SKIPPABLE_MAX (0x184D2A5F.to(u32))
+
+/// Maximum uncompressed block size for LZ4 frames.
++ enum BlockMaxSize {
+    /// 64 KiB blocks.
+    kb64
+    /// 256 KiB blocks.
+    kb256
+    /// 1 MiB blocks.
+    mb1
+    /// 4 MiB blocks (standard `lz4` CLI default).
+    mb4
+}
+
+fn block_max_bytes(b: BlockMaxSize) uint {
+    return match b : uint {
+        .kb64 => 64 * 1024
+        .kb256 => 256 * 1024
+        .mb1 => 1024 * 1024
+        .mb4 => 4 * 1024 * 1024
+    }
+}
+
+fn block_max_bd_code(b: BlockMaxSize) u8 {
+    return match b : u8 {
+        .kb64 => 4 << 4
+        .kb256 => 5 << 4
+        .mb1 => 6 << 4
+        .mb4 => 7 << 4
+    }
+}
+
+/// Options controlling LZ4 frame encoding.
++ struct FrameOptions {
+    /// Maximum uncompressed size of each block (default `mb4`).
+    + block_max_size: BlockMaxSize (BlockMaxSize.mb4)
+    /// Whether blocks are independent (default `true`).
+    + block_independent: bool (true)
+    /// Include a 4-byte xxHash32 checksum after each block (default `false`).
+    + block_checksum: bool (false)
+    /// Include a 4-byte xxHash32 content checksum after the end mark (default `true`).
+    + content_checksum: bool (true)
+    /// Write the uncompressed content size in the frame header when known (default `true`).
+    + content_size: bool (true)
+}
+
+fn write_u32_le(out: ByteBuffer, v: u32) $inline {
+    out.write_byte((v & 0xff).to(u8))
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+    out.write_byte(((v >> 16) & 0xff).to(u8))
+    out.write_byte(((v >> 24) & 0xff).to(u8))
+}
+
+fn read_u64_le(data: local &[u8], off: uint) u64 {
+    let lo = read_u32_le(data, off).to(u64)
+    let hi = read_u32_le(data, off + 4).to(u64)
+    return lo | (hi << 32)
+}
+
+// Writes frame header using a stack buffer so `out.lent` is never set.
+fn write_frame_header(out: ByteBuffer, opts: FrameOptions, known_size: ?u64) {
+    let hdr: [u8 x 19] = { 0... }
+    hdr[0] = 0x04
+    hdr[1] = 0x22
+    hdr[2] = 0x4d
+    hdr[3] = 0x18
+
+    let flg: u8 = 0x40
+    if opts.block_independent : flg = flg | 0x20
+    if opts.block_checksum : flg = flg | 0x10
+    if opts.content_size && isset(known_size) : flg = flg | 0x08
+    if opts.content_checksum : flg = flg | 0x04
+
+    hdr[4] = flg
+    hdr[5] = block_max_bd_code(opts.block_max_size)
+    let pos: uint = 6
+
+    if opts.content_size {
+        if isset(known_size) {
+            let sz = known_size
+            each 0 .. 8 as i {
+                hdr[pos + i] = ((sz >> (i * 8).to(u64)) & 0xff).to(u8)
+            }
+            pos += 8
+        }
+    }
+
+    let hdr_s: local &[u8] = hdr
+    let hc = (xxh32(hdr_s.view(4, pos - 4), 0) >> 8) & 0xff
+    hdr[pos] = hc.to(u8)
+    pos += 1
+    let hdr_out: local &[u8] = hdr
+    out.write(hdr_out.view(0, pos))
+}
+
+fn write_frame_block(raw: local &[u8], out: ByteBuffer, block_checksum: bool, tmp: ByteBuffer) {
+    if raw.length == 0 : return
+    tmp.clear()
+    compress_block_buf(raw, tmp)
+
+    if tmp.length < raw.length {
+        write_u32_le(out, tmp.length.to(u32))
+        out.write(tmp)
+        if block_checksum : write_u32_le(out, xxh32(tmp, 0))
+    } else {
+        write_u32_le(out, raw.length.to(u32) | 0x80000000)
+        out.write(raw)
+        if block_checksum : write_u32_le(out, xxh32(raw, 0))
+    }
+}
+
+fn compress_frame_buf(data: local &[u8], out: ByteBuffer, opts: FrameOptions) {
+    write_frame_header(out, opts, data.length.to(u64))
+
+    let block_max = block_max_bytes(opts.block_max_size)
+    let tmp = ByteBuffer.new(block_max < data.length ? block_max : data.length + 64)
+    let off: uint = 0
+    while off < data.length {
+        let take = data.length - off
+        if take > block_max : take = block_max
+        write_frame_block(data.view(off, take), out, opts.block_checksum, tmp)
+        off += take
+    }
+
+    write_u32_le(out, 0)
+    if opts.content_checksum {
+        write_u32_le(out, xxh32(data, 0))
+    }
+}
+
+fn decode_block_max_size(bd: u8) uint !Error {
+    if (bd & 0x8f) != 0 : throw .invalid_input
+    let code = (bd >> 4) & 0x07
+    if code == 4 : return 64 * 1024
+    if code == 5 : return 256 * 1024
+    if code == 6 : return 1024 * 1024
+    if code == 7 : return 4 * 1024 * 1024
+    throw .invalid_input
+}
+
+// Hashes `out[start .. start + len]` without calling `out.view(...)` so `out.into_string()` stays zero-copy.
+fn xxh32_bytebuffer(out: ByteBuffer, start: uint, len: uint) u32 {
+    let h = XxHash32.new(0)
+    let chunk: [u8 x 4096] = { 0... }
+    let chunk_s: local &[u8] = chunk
+    let off: uint = 0
+    while off < len {
+        let take = len - off
+        if take > 4096 : take = 4096
+        each 0 .. take as i {
+            chunk[i] = out.get(start + off + i)
+        }
+        h.update(chunk_s.view(0, take))
+        off += take
+    }
+    return h.digest()
+}
+
+fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+    let len = data.length
+    if len < 4 : throw .truncated
+
+    let ip: uint = 0
+    while ip < len {
+        if len - ip < 4 : throw .truncated
+        let magic = read_u32_le(data, ip)
+        ip += 4
+
+        if magic >= LZ4_SKIPPABLE_MIN && magic <= LZ4_SKIPPABLE_MAX {
+            if len - ip < 4 : throw .truncated
+            let skip_size = read_u32_le(data, ip).to(uint)
+            ip += 4
+            if skip_size > len - ip : throw .truncated
+            ip += skip_size
+            continue
+        }
+
+        if magic != LZ4_FRAME_MAGIC : throw .invalid_input
+
+        let desc_start = ip
+        if len - ip < 3 : throw .truncated
+        let flg = data[ip]
+        let bd = data[ip + 1]
+        ip += 2
+
+        let version = (flg >> 6) & 0x03
+        if version != 1 : throw .invalid_input
+        if (flg & 0x02) != 0 : throw .invalid_input
+
+        let block_indep = (flg & 0x20) != 0
+        let has_block_checksum = (flg & 0x10) != 0
+        let has_content_size = (flg & 0x08) != 0
+        let has_content_checksum = (flg & 0x04) != 0
+        let has_dict_id = (flg & 0x01) != 0
+
+        let block_max = decode_block_max_size(bd) !>
+
+        let expected_size: ?u64 = null
+        if has_content_size {
+            if len - ip < 8 : throw .truncated
+            expected_size = read_u64_le(data, ip)
+            ip += 8
+        }
+        if has_dict_id {
+            if len - ip < 4 : throw .truncated
+            ip += 4
+            throw .unsupported
+        }
+
+        let desc_len = ip - desc_start
+        if ip >= len : throw .truncated
+        let hc = data[ip].to(u32)
+        ip += 1
+        let expected_hc = (xxh32(data.view(desc_start, desc_len), 0) >> 8) & 0xff
+        if hc != expected_hc : throw .checksum
+
+        let frame_out_start = out.length
+
+        while true {
+            if len - ip < 4 : throw .truncated
+            let raw_bsize = read_u32_le(data, ip)
+            ip += 4
+
+            if raw_bsize == 0 : break
+
+            let uncompressed = (raw_bsize & 0x80000000) != 0
+            let bsize = (raw_bsize & 0x7fffffff).to(uint)
+            if bsize > block_max : throw .invalid_input
+            if bsize > len - ip : throw .truncated
+
+            let block_view = data.view(ip, bsize)
+            ip += bsize
+
+            if has_block_checksum {
+                if len - ip < 4 : throw .truncated
+                let bc = read_u32_le(data, ip)
+                ip += 4
+                if bc != xxh32(block_view, 0) : throw .checksum
+            }
+
+            let block_out_start = out.length
+            if uncompressed {
+                if bsize > limit - out.length : throw .too_large
+                out.write(block_view)
+            } else {
+                let dict_start = block_indep ? block_out_start : (block_out_start > frame_out_start + 65536 ? block_out_start - 65536 : frame_out_start)
+                let block_limit = block_out_start + block_max
+                if block_limit > limit : block_limit = limit
+                decompress_block_buf(block_view, out, dict_start, block_limit) !>
+            }
+        }
+
+        let produced = out.length - frame_out_start
+        if isset(expected_size) {
+            if produced.to(u64) != expected_size : throw .invalid_input
+        }
+
+        if has_content_checksum {
+            if len - ip < 4 : throw .truncated
+            let expected_cc = read_u32_le(data, ip)
+            ip += 4
+            let actual_cc = xxh32_bytebuffer(out, frame_out_start, produced)
+            if actual_cc != expected_cc : throw .checksum
+        }
+    }
+}
+
+/// Compresses `data` into the standard LZ4 frame format (`.lz4`).
++ fn compress(data: local &[u8], options: ?FrameOptions (null)) String {
+    let opts = options ?? FrameOptions {}
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_frame_buf(data, out, opts)
+    return out.into_string()
+}
+
+/// Compresses `data` into the standard LZ4 frame format written to `out` and returns bytes written.
++ fn compress_into(data: local &[u8], out: io.Writer, options: ?FrameOptions (null)) uint !io.IoError {
+    let opts = options ?? FrameOptions {}
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_frame_buf(data, buf, opts)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_frame_buf(data, tmp, opts)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Decompresses one or more concatenated LZ4 frames (`.lz4`), skipping skippable frames.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 3 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_frames_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            let cap = limit > uint.$max - before ? uint.$max : before + limit
+            decompress_frames_buf(data, buf, cap) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 3 + 64)
+            decompress_frames_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Streaming LZ4 frame compressor implementing `io.Writer`.
+///
+/// Always call `close()` after the last `write()` to flush buffered data and emit the end mark
+/// and optional content checksum. Call `reset()` to reuse internal buffers for a new stream.
++ class Compressor is io.Writer {
+    - out: io.Writer
+    - opts: FrameOptions
+    - block_max: uint
+    - pending: ByteBuffer
+    - scratch: ByteBuffer
+    - out_buf: ByteBuffer
+    - hasher: XxHash32
+    - started: bool (false)
+    - closed: bool (false)
+
+    /// Creates a new streaming LZ4 frame compressor writing to `out`.
+    + static fn new(out: io.Writer, options: ?FrameOptions (null)) Compressor {
+        let opts = options ?? FrameOptions {}
+        let bmax = block_max_bytes(opts.block_max_size)
+        return Compressor {
+            out: out
+            opts: opts
+            block_max: bmax
+            pending: ByteBuffer.new(bmax < 65536 ? bmax : 65536)
+            scratch: ByteBuffer.new(4096)
+            out_buf: ByteBuffer.new(4096)
+            hasher: XxHash32.new(0)
+        }
+    }
+
+    /// Resets the compressor to write a new LZ4 frame to `out`, reusing internal buffers.
+    + fn reset(out: io.Writer, options: ?FrameOptions (null)) {
+        this.out = out
+        if isset(options) {
+            this.opts = options
+            this.block_max = block_max_bytes(options.block_max_size)
+        }
+        this.pending.clear()
+        this.scratch.clear()
+        this.out_buf.clear()
+        this.hasher.reset(0)
+        this.started = false
+        this.closed = false
+    }
+
+    fn ensure_started() !io.IoError {
+        if this.started : return
+        this.started = true
+        let opts = this.opts
+        opts.content_size = false
+        this.out_buf.clear()
+        write_frame_header(this.out_buf, opts, null)
+        io.write_all(this.out, this.out_buf) !>
+    }
+
+    fn flush_block() !io.IoError {
+        if this.pending.length == 0 : return
+        this.ensure_started() !>
+        this.out_buf.clear()
+        write_frame_block(this.pending, this.out_buf, this.opts.block_checksum, this.scratch)
+        io.write_all(this.out, this.out_buf) !>
+        this.pending.clear()
+    }
+
+    /// Writes `data` into the LZ4 frame stream and returns `data.length`.
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.closed : throw .closed
+        if data.length == 0 : return 0
+        this.ensure_started() !>
+        if this.opts.content_checksum : this.hasher.update(data)
+
+        let off: uint = 0
+        while off < data.length {
+            let space = this.block_max - this.pending.length
+            let take = data.length - off
+            if take > space : take = space
+            this.pending.write(data.view(off, take))
+            off += take
+            if this.pending.length == this.block_max {
+                this.flush_block() !>
+            }
+        }
+        return data.length
+    }
+
+    /// Flushes any buffered data and writes the LZ4 frame end mark and optional content checksum.
+    + fn close() !io.IoError {
+        if this.closed : return
+        this.ensure_started() !>
+        this.flush_block() !>
+        this.out_buf.clear()
+        write_u32_le(this.out_buf, 0)
+        if this.opts.content_checksum {
+            write_u32_le(this.out_buf, this.hasher.digest())
+        }
+        io.write_all(this.out, this.out_buf) !>
+        this.closed = true
+    }
+}
+
+/// Streaming LZ4 frame decompressor implementing `io.Reader` in O(block_size) memory.
+///
+/// Call `reset()` to reuse internal buffers for a new stream.
++ class Decompressor is io.Reader {
+    - source: io.Reader
+    - raw_block: ByteBuffer
+    - window: ByteBuffer
+    - pos: uint (0)
+    - in_frame: bool (false)
+    - seen_frame: bool (false)
+    - eof: bool (false)
+    - block_indep: bool (true)
+    - has_block_checksum: bool (false)
+    - has_content_checksum: bool (false)
+    - expected_size: ?u64 (null)
+    - block_max: uint (65536)
+    - frame_produced: u64 (0)
+    - hasher: XxHash32
+
+    /// Creates a new streaming LZ4 frame decompressor reading from `source`.
+    + static fn new(source: io.Reader) Decompressor {
+        return Decompressor {
+            source: source
+            raw_block: ByteBuffer.new(4096)
+            window: ByteBuffer.new(4096)
+            hasher: XxHash32.new(0)
+        }
+    }
+
+    /// Resets the decompressor to read a new stream from `source`, reusing internal buffers.
+    + fn reset(source: io.Reader) {
+        this.source = source
+        this.raw_block.clear()
+        this.window.clear()
+        this.pos = 0
+        this.in_frame = false
+        this.seen_frame = false
+        this.eof = false
+        this.expected_size = null
+        this.frame_produced = 0
+        this.hasher.reset(0)
+    }
+
+    fn read_exact(dst: local mut &[u8], allow_eof_at_start: bool) bool !io.IoError {
+        let got: uint = 0
+        while got < dst.length {
+            let n = this.source.read(dst.view(got, dst.length - got)) ! {
+                if E == .closed : break
+                throw E
+            }
+            if n == 0 : break
+            got += n
+        }
+        if got == 0 && allow_eof_at_start : return false
+        if got < dst.length : throw .read
+        return true
+    }
+
+    fn read_u32_stream(allow_eof: bool) ?u32 !io.IoError {
+        let buf: [u8 x 4] = { 0... }
+        let ok = this.read_exact(buf, allow_eof) !>
+        if !ok : return null
+        return read_u32_le(buf, 0)
+    }
+
+    fn start_next_frame() bool !io.IoError {
+        while true {
+            let magic = this.read_u32_stream(this.seen_frame) !>
+            if !isset(magic) {
+                this.eof = true
+                return false
+            }
+
+            if magic >= LZ4_SKIPPABLE_MIN && magic <= LZ4_SKIPPABLE_MAX {
+                let skip = this.read_u32_stream(false) !> ?? throw .read
+                let rem = skip.to(uint)
+                let discard: [u8 x 4096] = { 0... }
+                let disc_s: local mut &[u8] = discard
+                while rem > 0 {
+                    let want = rem < 4096 ? rem : 4096
+                    let ok = this.read_exact(disc_s.view(0, want), false) !>
+                    if !ok : throw .read
+                    rem -= want
+                }
+                this.seen_frame = true
+                continue
+            }
+
+            if magic != LZ4_FRAME_MAGIC : throw .read
+
+            let desc: [u8 x 14] = { 0... }
+            let desc_s: local mut &[u8] = desc
+            let ok2 = this.read_exact(desc_s.view(0, 2), false) !>
+            if !ok2 : throw .read
+            let flg = desc[0]
+            let bd = desc[1]
+            let desc_len: uint = 2
+
+            if ((flg >> 6) & 0x03) != 1 || (flg & 0x02) != 0 : throw .read
+            this.block_indep = (flg & 0x20) != 0
+            this.has_block_checksum = (flg & 0x10) != 0
+            let has_csize = (flg & 0x08) != 0
+            this.has_content_checksum = (flg & 0x04) != 0
+            let has_dict = (flg & 0x01) != 0
+
+            this.block_max = decode_block_max_size(bd) ! throw .read
+            this.expected_size = null
+            if has_csize {
+                let ok8 = this.read_exact(desc_s.view(desc_len, 8), false) !>
+                if !ok8 : throw .read
+                this.expected_size = read_u64_le(desc, desc_len)
+                desc_len += 8
+            }
+            if has_dict : throw .read
+
+            let hc_buf: [u8 x 1] = { 0... }
+            let ok1 = this.read_exact(hc_buf, false) !>
+            if !ok1 : throw .read
+            let expected_hc = (xxh32(desc_s.view(0, desc_len), 0) >> 8) & 0xff
+            if hc_buf[0].to(u32) != expected_hc : throw .read
+
+            this.window.clear()
+            this.pos = 0
+            this.frame_produced = 0
+            this.hasher.reset(0)
+            this.in_frame = true
+            this.seen_frame = true
+            return true
+        }
+    }
+
+    fn load_next_block() bool !io.IoError {
+        while true {
+            if !this.in_frame {
+                let started = this.start_next_frame() !>
+                if !started : return false
+            }
+
+            let raw_bsize = this.read_u32_stream(false) !> ?? throw .read
+            if raw_bsize == 0 {
+                // End of frame
+                let exp_sz = this.expected_size
+                if isset(exp_sz) {
+                    if this.frame_produced != exp_sz : throw .read
+                }
+                if this.has_content_checksum {
+                    let expected_cc = this.read_u32_stream(false) !> ?? throw .read
+                    if this.hasher.digest() != expected_cc : throw .read
+                }
+                this.in_frame = false
+                continue
+            }
+
+            let uncompressed = (raw_bsize & 0x80000000) != 0
+            let bsize = (raw_bsize & 0x7fffffff).to(uint)
+            if bsize > this.block_max : throw .read
+
+            this.raw_block.clear()
+            let rem = bsize
+            let tmp: [u8 x 4096] = { 0... }
+            let tmp_s: local mut &[u8] = tmp
+            while rem > 0 {
+                let want = rem < 4096 ? rem : 4096
+                let ok = this.read_exact(tmp_s.view(0, want), false) !>
+                if !ok : throw .read
+                this.raw_block.write(tmp_s.view(0, want))
+                rem -= want
+            }
+
+            if this.has_block_checksum {
+                let expected_bc = this.read_u32_stream(false) !> ?? throw .read
+                if xxh32(this.raw_block, 0) != expected_bc : throw .read
+            }
+
+            // Retain up to 64 KiB of history for dependent blocks, clear for independent blocks
+            if this.block_indep {
+                this.window.clear()
+                this.pos = 0
+            } else if this.window.length > 65536 {
+                let drop = this.window.length - 65536
+                this.window.clear_until(drop)
+                this.pos = this.window.length
+            }
+
+            let block_out_start = this.window.length
+            if uncompressed {
+                this.window.write(this.raw_block)
+            } else {
+                let dict_start = this.block_indep ? block_out_start : 0
+                decompress_block_buf(this.raw_block, this.window, dict_start, block_out_start + this.block_max) ! throw .read
+            }
+
+            let produced = this.window.length - block_out_start
+            this.frame_produced += produced.to(u64)
+            if this.has_content_checksum && produced > 0 {
+                this.hasher.update(this.window.view(block_out_start, produced))
+            }
+            this.pos = block_out_start
+            if produced > 0 : return true
+        }
+    }
+
+    /// Reads decompressed bytes into `buf`, returning `0` at end of stream.
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if buf.length == 0 : return 0
+        while this.pos >= this.window.length {
+            if this.eof : return 0
+            let ok = this.load_next_block() !>
+            if !ok : return 0
+        }
+        let avail = this.window.length - this.pos
+        let n = buf.length < avail ? buf.length : avail
+        mem.copy(this.window.view(this.pos, n), buf.view(0, n))
+        this.pos += n
+        return n
+    }
+}

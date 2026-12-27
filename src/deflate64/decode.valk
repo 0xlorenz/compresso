@@ -1,0 +1,248 @@
+use valk.io
+
+// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) decoder.
+
+fn build_fixed_trees(lit_tree: HuffDecoder, dist_tree: HuffDecoder) !Error {
+    let lit_lens: [u8 x 288] = { 0... }
+    each 0 .. 144 as i { lit_lens[i] = 8 }
+    each 144 .. 112 as i { lit_lens[i] = 9 }
+    each 256 .. 24 as i { lit_lens[i] = 7 }
+    each 280 .. 8 as i { lit_lens[i] = 8 }
+    lit_tree.build(lit_lens, false) !>
+
+    let dist_lens: [u8 x 32] = { 5... }
+    dist_tree.build(dist_lens, false) !>
+}
+
+local struct BitState {
+    data: local &[u8]
+    pos: uint (0)
+    bits: u64 (0)
+    nbits: uint (0)
+}
+
+fn ensure_bits(bs: local mut &BitState, count: uint) !Error {
+    while bs.*.nbits < count {
+        if bs.*.pos >= bs.*.data.length : throw .truncated
+        bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
+        bs.*.pos += 1
+        bs.*.nbits += 8
+    }
+}
+
+fn read_bits(bs: local mut &BitState, count: uint) uint !Error {
+    if count == 0 : return 0
+    ensure_bits(bs, count) !>
+    let mask = (1.to(u64) << count.to(u64)) - 1
+    let val = (bs.*.bits & mask).to(uint)
+    bs.*.bits = bs.*.bits >> count.to(u64)
+    bs.*.nbits -= count
+    return val
+}
+
+fn align_byte(bs: local mut &BitState) {
+    let drop = bs.*.nbits & 7
+    bs.*.bits = bs.*.bits >> drop.to(u64)
+    bs.*.nbits -= drop
+}
+
+fn read_aligned_u16(bs: local mut &BitState) u16 !Error {
+    let lo = read_bits(bs, 8) !>
+    let hi = read_bits(bs, 8) !>
+    return (lo | (hi << 8)).to(u16)
+}
+
+fn decode_symbol(bs: local mut &BitState, tree: HuffDecoder) uint !Error {
+    if tree.empty : throw .invalid_input
+
+    while bs.*.nbits < D64_FAST_BITS && bs.*.pos < bs.*.data.length {
+        bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
+        bs.*.pos += 1
+        bs.*.nbits += 8
+    }
+    if bs.*.nbits >= D64_FAST_BITS {
+        let peek = (bs.*.bits & (D64_FAST_SIZE - 1).to(u64)).to(uint)
+        let flen = tree.fast_len[peek].to(uint)
+        if flen > 0 {
+            bs.*.bits = bs.*.bits >> flen.to(u64)
+            bs.*.nbits -= flen
+            return tree.fast_sym[peek].to(uint)
+        }
+    }
+
+    let code: int = 0
+    let first: int = 0
+    let index: uint = 0
+
+    each 1 .. tree.max_len as len {
+        let bit = read_bits(bs, 1) !>
+        code = (code << 1) | bit.to(int)
+        let count = tree.counts[len].to(int)
+        if code - count < first {
+            return tree.symbols[index + (code - first).to(uint)].to(uint)
+        }
+        index += count.to(uint)
+        first = (first + count) << 1
+    }
+    throw .invalid_input
+}
+
+fn read_dynamic_trees(bs: local mut &BitState, lit_tree: HuffDecoder, dist_tree: HuffDecoder) !Error {
+    let hlit = read_bits(bs, 5) !> + 257
+    let hdist = read_bits(bs, 5) !> + 1
+    let hclen = read_bits(bs, 4) !> + 4
+
+    if hlit > 286 || hdist > 32 : throw .invalid_input
+
+    let cl_lens: [u8 x 19] = { 0... }
+    each 0 .. hclen as i {
+        cl_lens[cl_order(i)] = (read_bits(bs, 3) !>).to(u8)
+    }
+
+    let cl_tree = HuffDecoder {}
+    cl_tree.build(cl_lens, false) !>
+
+    let total = hlit + hdist
+    let lens: [u8 x 320] = { 0... }
+    let idx: uint = 0
+    while idx < total {
+        let sym = decode_symbol(bs, cl_tree) !>
+        if sym < 16 {
+            lens[idx] = sym.to(u8)
+            idx += 1
+        } else if sym == 16 {
+            if idx == 0 : throw .invalid_input
+            let prev = lens[idx - 1]
+            let rep = read_bits(bs, 2) !> + 3
+            if idx + rep > total : throw .invalid_input
+            each 0 .. rep as _ {
+                lens[idx] = prev
+                idx += 1
+            }
+        } else if sym == 17 {
+            let rep = read_bits(bs, 3) !> + 3
+            if idx + rep > total : throw .invalid_input
+            each 0 .. rep as _ {
+                lens[idx] = 0
+                idx += 1
+            }
+        } else if sym == 18 {
+            let rep = read_bits(bs, 7) !> + 11
+            if idx + rep > total : throw .invalid_input
+            each 0 .. rep as _ {
+                lens[idx] = 0
+                idx += 1
+            }
+        } else {
+            throw .invalid_input
+        }
+    }
+
+    if lens[256] == 0 : throw .invalid_input
+
+    let lens_s: local &[u8] = lens
+    lit_tree.build(lens_s.view(0, hlit), false) !>
+    dist_tree.build(lens_s.view(hlit, hdist), true) !>
+}
+
+fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+    let bs = BitState { data: data }
+    let out_start = out.length
+    let lit_tree = HuffDecoder {}
+    let dist_tree = HuffDecoder {}
+
+    while true {
+        let bfinal = read_bits(&bs, 1) !>
+        let btype = read_bits(&bs, 2) !>
+
+        if btype == 0 {
+            // Stored block
+            align_byte(&bs)
+            let blen = read_aligned_u16(&bs) !>
+            let nlen = read_aligned_u16(&bs) !>
+            if (blen ^ nlen) != 0xffff : throw .invalid_input
+            let count = blen.to(uint)
+            if count > limit - (out.length - out_start) : throw .too_large
+            each 0 .. count as _ {
+                let b = read_bits(&bs, 8) !>
+                out.write_byte(b.to(u8))
+            }
+        } else if btype == 1 || btype == 2 {
+            if btype == 1 {
+                build_fixed_trees(lit_tree, dist_tree) !>
+            } else {
+                read_dynamic_trees(&bs, lit_tree, dist_tree) !>
+            }
+
+            while true {
+                let sym = decode_symbol(&bs, lit_tree) !>
+                if sym < 256 {
+                    if out.length - out_start >= limit : throw .too_large
+                    out.write_byte(sym.to(u8))
+                } else if sym == 256 {
+                    break
+                } else if sym <= 285 {
+                    let lidx = sym - 257
+                    let extra = len_extra(lidx)
+                    let mlen = len_base(lidx) + (extra > 0 ? (read_bits(&bs, extra) !>) : 0)
+
+                    let dsym = decode_symbol(&bs, dist_tree) !>
+                    if dsym >= 32 : throw .invalid_input
+                    let dextra = dist_extra(dsym)
+                    let dist = dist_base(dsym) + (dextra > 0 ? (read_bits(&bs, dextra) !>) : 0)
+
+                    let written = out.length - out_start
+                    if dist == 0 || dist > written || dist > D64_WINDOW_SIZE : throw .invalid_input
+                    if mlen > limit - written : throw .too_large
+
+                    let mstart = out.length - dist
+                    if dist == 1 {
+                        out.fill(out.get(mstart), mlen)
+                    } else {
+                        out.ensure_capacity(out.length + mlen)
+                        each 0 .. mlen as i {
+                            out.write_byte(out.get(mstart + i))
+                        }
+                    }
+                } else {
+                    throw .invalid_input
+                }
+            }
+        } else {
+            throw .invalid_input
+        }
+
+        if bfinal != 0 : break
+    }
+}
+
+/// Decompresses a raw Deflate64 (Enhanced Deflate / ZIP method 9) stream.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 3 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_d64_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a raw Deflate64 stream into `out` and returns the number of bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            decompress_d64_buf(data, buf, limit) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 3 + 64)
+            decompress_d64_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}

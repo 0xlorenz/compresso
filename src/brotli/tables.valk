@@ -1,0 +1,383 @@
+// RFC 7932 Brotli static tables, context LUTs, and fast canonical Huffman trees.
+
+value BR_MAX_HUFF_BITS (15)
+value BR_FAST_BITS (8)
+value BR_FAST_SIZE (256)
+
+// RFC 7932 Section 5: Insert length bases and extra bits (24 entries).
+@shared br_ins_base: [u32 x 24] ({
+    0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26,
+    34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594
+})
+@shared br_ins_extra: [u8 x 24] ({
+    0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3,
+    4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24
+})
+
+// RFC 7932 Section 5: Copy length bases and extra bits (24 entries).
+@shared br_copy_base: [u32 x 24] ({
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18,
+    22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118
+})
+@shared br_copy_extra: [u8 x 24] ({
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24
+})
+
+// RFC 7932 Section 5: 11 insert-and-copy code range offsets (insert_off, copy_off, dist_is_zero).
+@shared br_cmd_ins_off: [u8 x 11] ({ 0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16 })
+@shared br_cmd_copy_off: [u8 x 11] ({ 0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16 })
+
+// RFC 7932 Section 6: Block length bases and extra bits (26 entries).
+@shared br_blen_base: [u32 x 26] ({
+    1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113,
+    145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625
+})
+@shared br_blen_extra: [u8 x 26] ({
+    2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5,
+    5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24
+})
+
+// RFC 7932 Section 3.5: Code-length symbol order (18 entries).
+@shared br_cl_order: [u8 x 18] ({
+    1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15
+})
+
+// RFC 7932 Section 4: Short distance code index & signed offset for codes 0..15.
+@shared br_dist_short_idx: [u8 x 16] ({ 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 })
+@shared br_dist_short_off: [i8 x 16] ({ 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 })
+
+// RFC 7932 Section 7.1: Context lookup tables for UTF8 (lut0, lut1) and Signed (lut2).
+@shared br_lut0: [u8 x 256] ({
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+    44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+    12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+    52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+    12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56,
+    60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3
+})
+
+@shared br_lut1: [u8 x 256] ({
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+})
+
+@shared br_lut2: [u8 x 256] ({
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7
+})
+
+fn literal_context(mode: u8, p1: u8, p2: u8) uint $inline {
+    if mode == 0 : return (p1 & 0x3f).to(uint)
+    if mode == 1 : return (p1 >> 2).to(uint)
+    if mode == 2 : return (br_lut0[p1.to(uint)] | br_lut1[p2.to(uint)]).to(uint)
+    return ((br_lut2[p1.to(uint)].to(uint) << 3) | br_lut2[p2.to(uint)].to(uint))
+}
+
+fn br_reverse_bits(code: u32, nbits: uint) u32 $inline {
+    let v = code
+    let r: u32 = 0
+    each 0 .. nbits as _ {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    }
+    return r
+}
+
+fn alphabet_bits(alphabet_size: uint) uint {
+    if alphabet_size <= 1 : return 0
+    let v = alphabet_size - 1
+    let b: uint = 0
+    while v > 0 {
+        v = v >> 1
+        b += 1
+    }
+    return b
+}
+
+// LSB-first canonical Huffman decoder with 8-bit O(1) fast table + canonical slow path (up to 15 bits).
+class BrHuffTree {
+    single: bool (false)
+    single_sym: u16 (0)
+    max_len: uint (0)
+    fast_sym: [u16 x 256] ({ 0... })
+    fast_len: [u8 x 256] ({ 0... })
+    counts: [u16 x 16] ({ 0... })
+    symbols: Array[u16] (.{})
+
+    fn set_single(sym: u16) {
+        this.single = true
+        this.single_sym = sym
+        this.max_len = 0
+    }
+
+    fn build(lens: local &[u8]) !Error {
+        let n = lens.length
+        each 0 .. 16 as i { this.counts[i] = 0 }
+        let max_l: uint = 0
+        let nonzero: uint = 0
+        let last_sym: uint = 0
+
+        each 0 .. n as i {
+            let l = lens[i].to(uint)
+            if l > BR_MAX_HUFF_BITS : throw .invalid_input
+            if l > 0 {
+                this.counts[l] += 1
+                if l > max_l : max_l = l
+                nonzero += 1
+                last_sym = i
+            }
+        }
+
+        if nonzero == 0 : throw .invalid_input
+        if nonzero == 1 {
+            this.set_single(last_sym.to(u16))
+            return
+        }
+
+        this.single = false
+        this.max_len = max_l
+
+        // Validate complete Kraft sum (Brotli requires exact Kraft sum = 1 for >= 2 symbols)
+        let left: int = 1
+        each 1 .. BR_MAX_HUFF_BITS as bits {
+            left = left << 1
+            left -= this.counts[bits].to(int)
+            if left < 0 : throw .invalid_input
+        }
+        if left != 0 : throw .invalid_input
+
+        let offs: [u16 x 16] = { 0... }
+        let off: u16 = 0
+        each 1 .. BR_MAX_HUFF_BITS as bits {
+            offs[bits] = off
+            off += this.counts[bits]
+        }
+
+        this.symbols.clear()
+        this.symbols.reserve(nonzero)
+        each 0 .. nonzero as _ { this.symbols.append(0) }
+
+        each 0 .. n as sym {
+            let l = lens[sym].to(uint)
+            if l > 0 {
+                let idx = offs[l].to(uint)
+                this.symbols[idx] = sym.to(u16)
+                offs[l] += 1
+            }
+        }
+
+        // Populate 8-bit LSB-first lookup table
+        each 0 .. BR_FAST_SIZE as i { this.fast_len[i] = 0 }
+        let code: u32 = 0
+        let sym_idx: uint = 0
+        each 1 .. max_l as len {
+            let cnt = this.counts[len].to(uint)
+            if len <= BR_FAST_BITS {
+                let step: uint = 1.to(uint) << len
+                each 0 .. cnt as _ {
+                    let sym = this.symbols[sym_idx]
+                    let rev = br_reverse_bits(code, len).to(uint)
+                    let idx = rev
+                    while idx < BR_FAST_SIZE {
+                        this.fast_sym[idx] = sym
+                        this.fast_len[idx] = len.to(u8)
+                        idx += step
+                    }
+                    code += 1
+                    sym_idx += 1
+                }
+            } else {
+                code += cnt.to(u32)
+                sym_idx += cnt
+            }
+            code = code << 1
+        }
+    }
+}
+
+// Builds length-limited canonical Huffman code lengths (<= max_bits) from symbol frequencies.
+fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bits: uint) {
+    let n = freqs.length
+    each 0 .. n as i { out_lens[i] = 0 }
+
+    let active = Array[uint].new(64)
+    each 0 .. n as i {
+        if freqs[i] > 0 : active.append(i)
+    }
+
+    if active.length == 0 : return
+    if active.length == 1 {
+        out_lens[active[0]] = 1
+        return
+    }
+
+    let k = active.length
+    let total_nodes = k * 2 - 1
+    let weight = Array[u64].new(total_nodes)
+    let parent = Array[i32].new(total_nodes)
+    let alive = Array[bool].new(total_nodes)
+    each 0 .. total_nodes as _ {
+        weight.append(0)
+        parent.append(-1)
+        alive.append(false)
+    }
+
+    each 0 .. k as i {
+        weight[i] = freqs[active[i]].to(u64)
+        alive[i] = true
+    }
+
+    let next_node = k
+    while next_node < total_nodes {
+        let min1: uint = 0
+        let min2: uint = 0
+        let w1: u64 = u64.$max
+        let w2: u64 = u64.$max
+        each 0 .. next_node as j {
+            if !alive[j] : continue
+            let w = weight[j]
+            if w < w1 {
+                w2 = w1
+                min2 = min1
+                w1 = w
+                min1 = j
+            } else if w < w2 {
+                w2 = w
+                min2 = j
+            }
+        }
+        alive[min1] = false
+        alive[min2] = false
+        parent[min1] = next_node.to(i32)
+        parent[min2] = next_node.to(i32)
+        weight[next_node] = w1 + w2
+        alive[next_node] = true
+        next_node += 1
+    }
+
+    let depths = Array[u8].new(k)
+    let overflow = false
+    each 0 .. k as i {
+        let d: uint = 0
+        let cur = i
+        while parent[cur] >= 0 {
+            d += 1
+            cur = parent[cur].to(uint)
+        }
+        if d > max_bits {
+            d = max_bits
+            overflow = true
+        }
+        depths.append(d.to(u8))
+    }
+
+    if overflow {
+        let target: u64 = 1.to(u64) << max_bits.to(u64)
+        let kraft: u64 = 0
+        each 0 .. k as i {
+            kraft += 1.to(u64) << (max_bits - depths[i].to(uint)).to(u64)
+        }
+        while kraft > target {
+            let best: uint = 0
+            let best_d: u8 = 0
+            each 0 .. k as i {
+                let d = depths[i]
+                if d.to(uint) < max_bits && d > best_d {
+                    best_d = d
+                    best = i
+                }
+            }
+            let shift = (max_bits - depths[best].to(uint) - 1).to(u64)
+            depths[best] += 1
+            kraft -= 1.to(u64) << shift
+        }
+        while kraft < target {
+            let slack = target - kraft
+            let best: uint = k
+            let best_w: u64 = 0
+            each 0 .. k as i {
+                let d = depths[i].to(uint)
+                if d > 1 {
+                    let gain = 1.to(u64) << (max_bits - d).to(u64)
+                    if gain <= slack && (best == k || weight[i] > best_w) {
+                        best = i
+                        best_w = weight[i]
+                    }
+                }
+            }
+            if best == k : break
+            let gain = 1.to(u64) << (max_bits - depths[best].to(uint)).to(u64)
+            depths[best] -= 1
+            kraft += gain
+        }
+    }
+
+    each 0 .. k as i {
+        out_lens[active[i]] = depths[i]
+    }
+}
+
+fn build_br_huff_codes(lens: local &[u8], out_codes: local mut &[u16], max_bits: uint) {
+    let bl_count: [u16 x 16] = { 0... }
+    each 0 .. lens.length as i {
+        let l = lens[i].to(uint)
+        if l > 0 : bl_count[l] += 1
+    }
+
+    let next_code: [u32 x 16] = { 0... }
+    let code: u32 = 0
+    each 1 .. max_bits as bits {
+        code = (code + bl_count[bits - 1].to(u32)) << 1
+        next_code[bits] = code
+    }
+
+    each 0 .. lens.length as sym {
+        let l = lens[sym].to(uint)
+        if l > 0 {
+            let c = next_code[l]
+            next_code[l] += 1
+            out_codes[sym] = br_reverse_bits(c, l).to(u16)
+        } else {
+            out_codes[sym] = 0
+        }
+    }
+}

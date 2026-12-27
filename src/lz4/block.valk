@@ -1,0 +1,448 @@
+use valk.io
+use valk.mem
+
+value LZ4_MIN_MATCH (4)
+value LZ4_MF_LIMIT (12)
+value LZ4_LAST_LITERALS (5)
+value LZ4_MAX_DISTANCE (65535)
+value LZ4_HASH_BITS (12)
+value LZ4_HASH_SIZE (4096)
+
+fn lz4_hash(v: u32) uint $inline {
+    return ((v * 2654435761) >> (32 - LZ4_HASH_BITS)).to(uint)
+}
+
+fn write_length_ext(out: ByteBuffer, len: uint) {
+    let rem = len
+    while rem >= 255 {
+        out.write_byte(255)
+        rem -= 255
+    }
+    out.write_byte(rem.to(u8))
+}
+
+fn write_u16_le(out: ByteBuffer, v: u16) $inline {
+    out.write_byte((v & 0xff).to(u8))
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+}
+
+/// Returns the worst-case LZ4 block size for an input of `input_size` bytes.
++ fn max_compressed_size(input_size: uint) uint {
+    return input_size + (input_size / 255) + 16
+}
+
+fn compress_block_buf(data: local &[u8], out: ByteBuffer) {
+    let len = data.length
+    if len == 0 : return
+
+    if len < LZ4_MF_LIMIT + 1 {
+        let token: u8 = (len >= 15 ? 15 : len).to(u8) << 4
+        out.write_byte(token)
+        if len >= 15 : write_length_ext(out, len - 15)
+        out.write(data)
+        return
+    }
+
+    let table: [u32 x 4096] = { 0... }
+    let mflimit = len - LZ4_MF_LIMIT
+    let match_limit = len - LZ4_LAST_LITERALS
+    let ip: uint = 0
+    let anchor: uint = 0
+
+    table[lz4_hash(read_u32_le(data, 0))] = 1
+    ip = 1
+
+    while ip <= mflimit {
+        let step: uint = 1
+        let search_match_nb: uint = 1 << 6
+        let ref_pos: uint = 0
+        let found = false
+
+        while ip <= mflimit {
+            let v = read_u32_le(data, ip)
+            let h = lz4_hash(v)
+            let prev = table[h].to(uint)
+            table[h] = (ip + 1).to(u32)
+
+            if prev > 0 {
+                let candidate = prev - 1
+                if ip - candidate <= LZ4_MAX_DISTANCE && read_u32_le(data, candidate) == v {
+                    ref_pos = candidate
+                    found = true
+                    break
+                }
+            }
+
+            ip += step
+            search_match_nb += 1
+            step = search_match_nb >> 6
+        }
+
+        if !found : break
+
+        while ip > anchor && ref_pos > 0 && data[ip - 1] == data[ref_pos - 1] {
+            ip -= 1
+            ref_pos -= 1
+        }
+
+        let lit_len = ip - anchor
+        let offset = ip - ref_pos
+
+        let match_len = LZ4_MIN_MATCH
+        while ip + match_len < match_limit && data[ip + match_len] == data[ref_pos + match_len] {
+            match_len += 1
+        }
+
+        let ml_code = match_len - LZ4_MIN_MATCH
+        let tok_lit: uint = lit_len >= 15 ? 15 : lit_len
+        let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
+        out.write_byte(((tok_lit << 4) | tok_ml).to(u8))
+
+        if lit_len >= 15 : write_length_ext(out, lit_len - 15)
+        if lit_len > 0 : out.write(data.view(anchor, lit_len))
+
+        write_u16_le(out, offset.to(u16))
+        if ml_code >= 15 : write_length_ext(out, ml_code - 15)
+
+        ip += match_len
+        anchor = ip
+
+        if ip <= mflimit && ip >= 2 {
+            table[lz4_hash(read_u32_le(data, ip - 2))] = (ip - 1).to(u32)
+        }
+    }
+
+    let last_lit = len - anchor
+    let last_tok: uint = last_lit >= 15 ? 15 : last_lit
+    out.write_byte((last_tok << 4).to(u8))
+    if last_lit >= 15 : write_length_ext(out, last_lit - 15)
+    if last_lit > 0 : out.write(data.view(anchor, last_lit))
+}
+
+fn decompress_block_buf(data: local &[u8], out: ByteBuffer, dict_start: uint, limit: uint) !Error {
+    let len = data.length
+    if len == 0 : return
+
+    let ip: uint = 0
+    while ip < len {
+        let token = data[ip].to(uint)
+        ip += 1
+
+        let lit_len = token >> 4
+        if lit_len == 15 {
+            while true {
+                if ip >= len : throw .truncated
+                let b = data[ip].to(uint)
+                ip += 1
+                if lit_len > uint.$max - b : throw .invalid_input
+                lit_len += b
+                if b != 255 : break
+            }
+        }
+
+        if lit_len > len - ip : throw .truncated
+        if lit_len > limit - out.length : throw .too_large
+
+        if lit_len > 0 {
+            out.write(data.view(ip, lit_len))
+            ip += lit_len
+        }
+
+        if ip == len : return
+
+        if len - ip < 2 : throw .truncated
+        let offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+        ip += 2
+        if offset == 0 : throw .invalid_input
+
+        let avail = out.length - dict_start
+        if offset > avail : throw .invalid_input
+
+        let match_len = (token & 0x0f) + LZ4_MIN_MATCH
+        if (token & 0x0f) == 15 {
+            while true {
+                if ip >= len : throw .truncated
+                let b = data[ip].to(uint)
+                ip += 1
+                if match_len > uint.$max - b : throw .invalid_input
+                match_len += b
+                if b != 255 : break
+            }
+        }
+
+        if match_len > limit - out.length : throw .too_large
+
+        let match_start = out.length - offset
+        if offset == 1 {
+            out.fill(out.get(match_start), match_len)
+        } else {
+            out.ensure_capacity(out.length + match_len)
+            each 0 .. match_len as i {
+                out.write_byte(out.get(match_start + i))
+            }
+        }
+    }
+}
+
+/// Compresses `data` into a raw LZ4 block (without a frame header or checksum).
++ fn compress_block(data: local &[u8]) String {
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_block_buf(data, out)
+    return out.into_string()
+}
+
+/// Compresses `data` into a raw LZ4 block written to `out` and returns the bytes written.
++ fn compress_block_into(data: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_block_buf(data, buf)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_block_buf(data, tmp)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+fn write_ext_in(dst: local mut &[u8], op: uint, len: uint) uint !Error {
+    let p = op
+    let rem = len
+    while rem >= 255 {
+        if p >= dst.length : throw .too_large
+        dst[p] = 255
+        p += 1
+        rem -= 255
+    }
+    if p >= dst.length : throw .too_large
+    dst[p] = rem.to(u8)
+    return p + 1
+}
+
+/// Compresses `data` into a raw LZ4 block directly inside `dst` with zero heap allocation,
+/// returning the number of bytes written.
+///
+/// Throws `.too_large` if `dst` is too small to hold the compressed block.
++ fn compress_block_in(data: local &[u8], dst: local mut &[u8]) uint !Error {
+    let len = data.length
+    if len == 0 : return 0
+
+    let dst_len = dst.length
+    let op: uint = 0
+
+    if len < LZ4_MF_LIMIT + 1 {
+        if op >= dst_len : throw .too_large
+        dst[op] = (len >= 15 ? 15 : len).to(u8) << 4
+        op += 1
+        if len >= 15 {
+            op = write_ext_in(dst, op, len - 15) !>
+        }
+        if len > dst_len - op : throw .too_large
+        mem.copy(data, dst.view(op, len))
+        return op + len
+    }
+
+    let table: [u32 x 4096] = { 0... }
+    let mflimit = len - LZ4_MF_LIMIT
+    let match_limit = len - LZ4_LAST_LITERALS
+    let ip: uint = 1
+    let anchor: uint = 0
+
+    table[lz4_hash(read_u32_le(data, 0))] = 1
+
+    while ip <= mflimit {
+        let step: uint = 1
+        let search_match_nb: uint = 1 << 6
+        let ref_pos: uint = 0
+        let found = false
+
+        while ip <= mflimit {
+            let v = read_u32_le(data, ip)
+            let h = lz4_hash(v)
+            let prev = table[h].to(uint)
+            table[h] = (ip + 1).to(u32)
+
+            if prev > 0 {
+                let candidate = prev - 1
+                if ip - candidate <= LZ4_MAX_DISTANCE && read_u32_le(data, candidate) == v {
+                    ref_pos = candidate
+                    found = true
+                    break
+                }
+            }
+
+            ip += step
+            search_match_nb += 1
+            step = search_match_nb >> 6
+        }
+
+        if !found : break
+
+        while ip > anchor && ref_pos > 0 && data[ip - 1] == data[ref_pos - 1] {
+            ip -= 1
+            ref_pos -= 1
+        }
+
+        let lit_len = ip - anchor
+        let offset = ip - ref_pos
+
+        let match_len = LZ4_MIN_MATCH
+        while ip + match_len < match_limit && data[ip + match_len] == data[ref_pos + match_len] {
+            match_len += 1
+        }
+
+        let ml_code = match_len - LZ4_MIN_MATCH
+        let tok_lit: uint = lit_len >= 15 ? 15 : lit_len
+        let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
+        if op >= dst_len : throw .too_large
+        dst[op] = ((tok_lit << 4) | tok_ml).to(u8)
+        op += 1
+
+        if lit_len >= 15 {
+            op = write_ext_in(dst, op, lit_len - 15) !>
+        }
+        if lit_len > 0 {
+            if lit_len > dst_len - op : throw .too_large
+            mem.copy(data.view(anchor, lit_len), dst.view(op, lit_len))
+            op += lit_len
+        }
+
+        if dst_len - op < 2 : throw .too_large
+        dst[op] = (offset & 0xff).to(u8)
+        dst[op + 1] = ((offset >> 8) & 0xff).to(u8)
+        op += 2
+
+        if ml_code >= 15 {
+            op = write_ext_in(dst, op, ml_code - 15) !>
+        }
+
+        ip += match_len
+        anchor = ip
+
+        if ip <= mflimit && ip >= 2 {
+            table[lz4_hash(read_u32_le(data, ip - 2))] = (ip - 1).to(u32)
+        }
+    }
+
+    let last_lit = len - anchor
+    let last_tok: uint = last_lit >= 15 ? 15 : last_lit
+    if op >= dst_len : throw .too_large
+    dst[op] = (last_tok << 4).to(u8)
+    op += 1
+    if last_lit >= 15 {
+        op = write_ext_in(dst, op, last_lit - 15) !>
+    }
+    if last_lit > 0 {
+        if last_lit > dst_len - op : throw .too_large
+        mem.copy(data.view(anchor, last_lit), dst.view(op, last_lit))
+        op += last_lit
+    }
+    return op
+}
+
+/// Decompresses a raw LZ4 block.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress_block(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 3 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_block_buf(data, out, 0, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a raw LZ4 block into `out` and returns the bytes written.
++ fn decompress_block_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            let cap = limit > uint.$max - before ? uint.$max : before + limit
+            decompress_block_buf(data, buf, before, cap) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 3 + 64)
+            decompress_block_buf(data, tmp, 0, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Decompresses a raw LZ4 block directly into `dst` with zero heap allocation, returning bytes written.
+///
+/// Throws `.too_large` if the decompressed output exceeds `dst.length`.
++ fn decompress_block_in(data: local &[u8], dst: local mut &[u8]) uint !Error {
+    let len = data.length
+    if len == 0 : return 0
+
+    let ip: uint = 0
+    let op: uint = 0
+    let dst_len = dst.length
+
+    while ip < len {
+        let token = data[ip].to(uint)
+        ip += 1
+
+        let lit_len = token >> 4
+        if lit_len == 15 {
+            while true {
+                if ip >= len : throw .truncated
+                let b = data[ip].to(uint)
+                ip += 1
+                if lit_len > uint.$max - b : throw .invalid_input
+                lit_len += b
+                if b != 255 : break
+            }
+        }
+
+        if lit_len > len - ip : throw .truncated
+        if lit_len > dst_len - op : throw .too_large
+
+        if lit_len > 0 {
+            mem.copy(data.view(ip, lit_len), dst.view(op, lit_len))
+            ip += lit_len
+            op += lit_len
+        }
+
+        if ip == len : return op
+
+        if len - ip < 2 : throw .truncated
+        let offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+        ip += 2
+        if offset == 0 || offset > op : throw .invalid_input
+
+        let match_len = (token & 0x0f) + LZ4_MIN_MATCH
+        if (token & 0x0f) == 15 {
+            while true {
+                if ip >= len : throw .truncated
+                let b = data[ip].to(uint)
+                ip += 1
+                if match_len > uint.$max - b : throw .invalid_input
+                match_len += b
+                if b != 255 : break
+            }
+        }
+
+        if match_len > dst_len - op : throw .too_large
+
+        let match_start = op - offset
+        if offset >= match_len {
+            mem.copy(dst.view(match_start, match_len), dst.view(op, match_len))
+        } else if offset == 1 {
+            mem.fill(dst.view(op, match_len), dst[match_start])
+        } else {
+            each 0 .. match_len as i {
+                dst[op + i] = dst[match_start + i]
+            }
+        }
+        op += match_len
+    }
+    return op
+}

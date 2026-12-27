@@ -1,0 +1,651 @@
+use valk.io
+
+// RFC 7932 Brotli encoder.
+
+value BR_HASH_BITS (15)
+value BR_HASH_SIZE (32768)
+value BR_CHAIN_SIZE (65536)
+value BR_CHAIN_MASK (65535)
+value BR_META_BLOCK_MAX (1048576) // 1 MiB meta-blocks
+
+/// Options controlling Brotli compression.
++ struct Options {
+    /// Compression effort `0..11` (default `4`; `0` stores uncompressed meta-blocks).
+    + quality: uint (4)
+    /// Log2 sliding window size `10..24` (default `22`, i.e. 4 MiB window).
+    + lgwin: uint (22)
+}
+
+class BrBitWriter {
+    out: ByteBuffer
+    bits: u64 (0)
+    nbits: uint (0)
+
+    fn write_bits(val: u64, count: uint) $inline {
+        if count == 0 : return
+        this.bits = this.bits | ((val & ((1.to(u64) << count.to(u64)) - 1)) << this.nbits.to(u64))
+        this.nbits += count
+        while this.nbits >= 8 {
+            this.out.write_byte((this.bits & 0xff).to(u8))
+            this.bits = this.bits >> 8
+            this.nbits -= 8
+        }
+    }
+
+    fn align_byte() {
+        let rem = this.nbits & 7
+        if rem > 0 {
+            this.write_bits(0, 8 - rem)
+        }
+    }
+
+    fn flush() {
+        this.align_byte()
+    }
+}
+
+fn write_wbits(bw: BrBitWriter, lgwin: uint) {
+    if lgwin == 16 {
+        bw.write_bits(0, 1)
+    } else if lgwin == 17 {
+        bw.write_bits(1, 7)
+    } else if lgwin >= 18 && lgwin <= 24 {
+        bw.write_bits(1 | ((lgwin - 17) << 1), 4)
+    } else {
+        // lgwin 10..15
+        bw.write_bits(1 | ((lgwin - 8) << 4), 7)
+    }
+}
+
+fn write_mlen_header(bw: BrBitWriter, mlen: uint, is_last: bool, is_uncompressed: bool) {
+    bw.write_bits(is_last ? 1 : 0, 1)
+    if is_last : bw.write_bits(0, 1) // ISLASTEMPTY = 0
+
+    let mlen_m1 = mlen - 1
+    let nibbles: uint = 4
+    if mlen_m1 >= (1 << 20) : nibbles = 6
+    else if mlen_m1 >= (1 << 16) : nibbles = 5
+
+    bw.write_bits((nibbles - 4).to(u64), 2)
+    bw.write_bits(mlen_m1.to(u64), nibbles * 4)
+    if !is_last {
+        bw.write_bits(is_uncompressed ? 1 : 0, 1)
+    }
+}
+
+// Writes a canonical prefix code (simple for 1..4 symbols, complex for >4 symbols).
+fn write_prefix_code(bw: BrBitWriter, lens: local &[u8], alphabet_size: uint) {
+    let active = Array[uint].new(8)
+    each 0 .. alphabet_size as sym {
+        if lens[sym] > 0 : active.append(sym)
+    }
+
+    let n = active.length
+    let abits = alphabet_bits(alphabet_size)
+
+    if n == 0 {
+        // Fallback: single dummy symbol 0
+        bw.write_bits(1, 2) // hskip = 1 (simple)
+        bw.write_bits(0, 2) // nsym = 1
+        bw.write_bits(0, abits)
+        return
+    }
+
+    if n <= 4 {
+        bw.write_bits(1, 2) // simple prefix code
+        bw.write_bits((n - 1).to(u64), 2)
+        if n == 1 {
+            bw.write_bits(active[0].to(u64), abits)
+        } else if n == 2 {
+            bw.write_bits(active[0].to(u64), abits)
+            bw.write_bits(active[1].to(u64), abits)
+        } else if n == 3 {
+            // Find the symbol of length 1 (must go first)
+            let s0: uint = active[0]
+            let s1: uint = active[1]
+            let s2: uint = active[2]
+            if lens[s1] == 1 {
+                let tmp = s0; s0 = s1; s1 = tmp
+            } else if lens[s2] == 1 {
+                let tmp = s0; s0 = s2; s2 = tmp
+            }
+            bw.write_bits(s0.to(u64), abits)
+            bw.write_bits(s1.to(u64), abits)
+            bw.write_bits(s2.to(u64), abits)
+        } else {
+            // Check whether lengths are [2,2,2,2] or [1,2,3,3]
+            let all_two = lens[active[0]] == 2 && lens[active[1]] == 2 && lens[active[2]] == 2 && lens[active[3]] == 2
+            if all_two {
+                each 0 .. 4 as i { bw.write_bits(active[i].to(u64), abits) }
+                bw.write_bits(0, 1)
+            } else {
+                // Order by length ascending: 1, 2, 3, 3
+                let ord: [uint x 4] = { active[0], active[1], active[2], active[3] }
+                each 0 .. 4 as i {
+                    each (i + 1) .. (3 - i) as j {
+                        if lens[ord[j]] < lens[ord[i]] {
+                            let tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp
+                        }
+                    }
+                }
+                each 0 .. 4 as i { bw.write_bits(ord[i].to(u64), abits) }
+                bw.write_bits(1, 1)
+            }
+        }
+        return
+    }
+
+    // Complex prefix code: emit code-length symbols (0..15, no RLE needed when small; RLE for zeros!)
+    let trimmed = alphabet_size
+    while trimmed > 0 && lens[trimmed - 1] == 0 { trimmed -= 1 }
+
+    let rle_syms = Array[u8].new(trimmed)
+    let rle_extra = Array[u8].new(trimmed)
+    let i: uint = 0
+    while i < trimmed {
+        if lens[i] == 0 {
+            let run: uint = 1
+            while i + run < trimmed && lens[i + run] == 0 { run += 1 }
+            if run >= 3 {
+                // RFC 7932 Section 3.5 cumulative bijective base-8 encoding for repeat-zero (symbol 17)
+                let digits: [u8 x 12] = { 0... }
+                let ndig: uint = 0
+                let x = run - 2
+                while x > 0 {
+                    x -= 1
+                    digits[ndig] = (x & 7).to(u8)
+                    ndig += 1
+                    x = x >> 3
+                }
+                let d = ndig
+                while d > 0 {
+                    d -= 1
+                    rle_syms.append(17)
+                    rle_extra.append(digits[d])
+                }
+            } else {
+                each 0 .. run as _ {
+                    rle_syms.append(0)
+                    rle_extra.append(0)
+                }
+            }
+            i += run
+        } else {
+            rle_syms.append(lens[i])
+            rle_extra.append(0)
+            i += 1
+        }
+    }
+
+    let cl_freqs: [u32 x 18] = { 0... }
+    each rle_syms as s { cl_freqs[s.to(uint)] += 1 }
+    let cl_lens: [u8 x 18] = { 0... }
+    build_br_huff_lengths(cl_freqs, cl_lens, 5)
+
+    // Write hskip = 0
+    bw.write_bits(0, 2)
+
+    // Emit code-length code lengths in br_cl_order until Kraft space == 0
+    let cl_fixed_val: [u8 x 6] = { 0, 7, 3, 2, 1, 15 }
+    let cl_fixed_bits: [u8 x 6] = { 2, 4, 3, 2, 2, 4 }
+
+    let cl_nonzero: uint = 0
+    each 0 .. 18 as k { if cl_lens[k] > 0 : cl_nonzero += 1 }
+
+    let space: int = 32
+    let k: uint = 0
+    while k < 18 && space > 0 {
+        let sym = br_cl_order[k].to(uint)
+        let l = cl_lens[sym].to(uint)
+        bw.write_bits(cl_fixed_val[l].to(u64), cl_fixed_bits[l].to(uint))
+        if l > 0 {
+            space -= 32 >> l.to(int)
+        }
+        k += 1
+    }
+
+    let cl_codes: [u16 x 18] = { 0... }
+    build_br_huff_codes(cl_lens, cl_codes, 5)
+
+    each 0 .. rle_syms.length as r {
+        let s = rle_syms[r].to(uint)
+        if cl_nonzero > 1 {
+            bw.write_bits(cl_codes[s].to(u64), cl_lens[s].to(uint))
+        }
+        if s == 17 {
+            bw.write_bits(rle_extra[r].to(u64), 3)
+        }
+    }
+}
+
+fn find_ins_code(ins_len: uint) (uint, uint, uint) {
+    let idx: uint = 0
+    while idx < 23 && ins_len >= br_ins_base[idx + 1].to(uint) {
+        idx += 1
+    }
+    return (idx, ins_len - br_ins_base[idx].to(uint), br_ins_extra[idx].to(uint))
+}
+
+fn find_copy_code(copy_len: uint) (uint, uint, uint) {
+    let idx: uint = 0
+    while idx < 23 && copy_len >= br_copy_base[idx + 1].to(uint) {
+        idx += 1
+    }
+    return (idx, copy_len - br_copy_base[idx].to(uint), br_copy_extra[idx].to(uint))
+}
+
+fn combine_cmd_code(ins_code: uint, copy_code: uint, dist_is_zero: bool) uint {
+    let ig = ins_code >> 3
+    let cg = copy_code >> 3
+    let range_idx: uint = 0
+    if dist_is_zero && ig == 0 && cg == 0 {
+        range_idx = 0
+    } else if dist_is_zero && ig == 0 && cg == 1 {
+        range_idx = 1
+    } else if ig == 0 && cg == 0 {
+        range_idx = 2
+    } else if ig == 0 && cg == 1 {
+        range_idx = 3
+    } else if ig == 1 && cg == 0 {
+        range_idx = 4
+    } else if ig == 1 && cg == 1 {
+        range_idx = 5
+    } else if ig == 0 && cg == 2 {
+        range_idx = 6
+    } else if ig == 2 && cg == 0 {
+        range_idx = 7
+    } else if ig == 1 && cg == 2 {
+        range_idx = 8
+    } else if ig == 2 && cg == 1 {
+        range_idx = 9
+    } else {
+        range_idx = 10
+    }
+    return (range_idx << 6) | ((ins_code & 7) << 3) | (copy_code & 7)
+}
+
+// Encodes distance with npostfix = 0, ndirect = 0:
+// dcode = 16 + ((ndistbits - 1) << 1) + ((val >> ndistbits) & 1), where val = distance + 3.
+fn encode_distance_sym(dist: uint) (uint, uint, uint) {
+    let val = dist + 3
+    let bit: uint = 0
+    let tmp = val
+    while tmp >= 4 {
+        tmp = tmp >> 1
+        bit += 1
+    }
+    let ndistbits = bit
+    let hcode = (val >> ndistbits) & 1
+    let dcode = 16 + ((ndistbits - 1) << 1) + hcode
+    let extra = val & ((1.to(uint) << ndistbits) - 1)
+    return (dcode, extra, ndistbits)
+}
+
+struct BrCmd {
+    lit_start: uint
+    ins_len: uint
+    copy_len: uint
+    dist: uint
+    dcode: u16
+    dextra: u32
+    dbits: u8
+    dist_is_zero: bool
+}
+
+class BrEncWorkspace {
+    head: Array[i32] (.{})
+    prev: Array[i32] (.{})
+    cmds: Array[BrCmd] (.{})
+    trial_buf: ByteBuffer (ByteBuffer.new(4096))
+
+    fn prepare_chains() {
+        if this.head.length != BR_HASH_SIZE {
+            this.head.clear()
+            this.head.reserve(BR_HASH_SIZE)
+            each 0 .. BR_HASH_SIZE as _ { this.head.append(-1) }
+        } else {
+            each 0 .. BR_HASH_SIZE as i { this.head[i] = -1 }
+        }
+        if this.prev.length != BR_CHAIN_SIZE {
+            this.prev.clear()
+            this.prev.reserve(BR_CHAIN_SIZE)
+            each 0 .. BR_CHAIN_SIZE as _ { this.prev.append(-1) }
+        }
+    }
+}
+
+global thread_br_enc: ?BrEncWorkspace (null)
+
+fn get_br_enc_ws() BrEncWorkspace {
+    let ws = thread_br_enc
+    if isset(ws) : return ws
+    let made = BrEncWorkspace {}
+    thread_br_enc = made
+    return made
+}
+
+fn br_hash4(data: local &[u8], pos: uint) uint $inline {
+    let v = data[pos].to(u32)
+        | (data[pos + 1].to(u32) << 8)
+        | (data[pos + 2].to(u32) << 16)
+        | (data[pos + 3].to(u32) << 24)
+    return ((v * 0x1e35a7bd) >> (32 - BR_HASH_BITS)).to(uint)
+}
+
+fn compress_brotli_buf(data: local &[u8], out: ByteBuffer, opts: Options) {
+    let lgwin = opts.lgwin < 10 ? 10 : (opts.lgwin > 24 ? 24 : opts.lgwin)
+    let quality = opts.quality > 11 ? 11 : opts.quality
+    let window_size: uint = (1.to(uint) << lgwin) - 16
+
+    let bw = BrBitWriter { out: out }
+    write_wbits(bw, lgwin)
+
+    if data.length == 0 {
+        // ISLAST = 1, ISLASTEMPTY = 1
+        bw.write_bits(3, 2)
+        bw.flush()
+        return
+    }
+
+    if quality == 0 {
+        let off: uint = 0
+        while off < data.length {
+            let take = data.length - off
+            if take > BR_META_BLOCK_MAX : take = BR_META_BLOCK_MAX
+            // Always emit non-last uncompressed meta-block, then empty last block
+            write_mlen_header(bw, take, false, true)
+            bw.align_byte()
+            out.write(data.view(off, take))
+            off += take
+        }
+        bw.write_bits(3, 2) // ISLAST = 1, ISLASTEMPTY = 1
+        bw.flush()
+        return
+    }
+
+    let ws = get_br_enc_ws()
+    ws.prepare_chains()
+
+    let max_chain: uint = quality <= 1 ? 2 : (quality <= 3 ? 8 : (quality <= 6 ? 24 : (quality <= 9 ? 64 : 128)))
+    let max_dist = window_size < BR_CHAIN_SIZE ? window_size : BR_CHAIN_SIZE
+
+    let dist_rb: [uint x 4] = { 16, 15, 11, 4 }
+    let dist_rb_idx: uint = 0
+
+    let block_start: uint = 0
+    while block_start < data.length {
+        let block_end = block_start + BR_META_BLOCK_MAX
+        if block_end > data.length : block_end = data.length
+        let block_len = block_end - block_start
+        let is_last = block_end == data.length
+
+        ws.cmds.clear()
+
+        let lit_freqs: [u32 x 256] = { 0... }
+        let cmd_freqs: [u32 x 704] = { 0... }
+        let dist_freqs: [u32 x 64] = { 0... }
+
+        let saved_rb: [uint x 4] = { dist_rb[0], dist_rb[1], dist_rb[2], dist_rb[3] }
+        let saved_rb_idx = dist_rb_idx
+
+        let pos = block_start
+        let lit_start = block_start
+
+        while pos < block_end {
+            let best_len: uint = 0
+            let best_dist: uint = 0
+
+            if pos + 4 <= block_end {
+                let h = br_hash4(data, pos)
+                let cur = ws.head[h]
+                ws.prev[pos & BR_CHAIN_MASK] = cur
+                ws.head[h] = pos.to(i32)
+
+                let max_ml = block_end - pos
+                let chain = max_chain
+                while cur >= 0 && chain > 0 {
+                    let cpos = cur.to(uint)
+                    if pos <= cpos : break
+                    let dist = pos - cpos
+                    if dist > max_dist : break
+
+                    if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1]
+                        && data[cpos + 2] == data[pos + 2] && data[cpos + 3] == data[pos + 3] {
+                        if best_len < 4 || data[cpos + best_len] == data[pos + best_len] {
+                            let mlen: uint = 4
+                            while mlen < max_ml && data[cpos + mlen] == data[pos + mlen] {
+                                mlen += 1
+                            }
+                            if mlen > best_len {
+                                best_len = mlen
+                                best_dist = dist
+                                if best_len >= 128 && quality <= 6 : break
+                                if best_len == max_ml : break
+                            }
+                        }
+                    }
+
+                    let next = ws.prev[cpos & BR_CHAIN_MASK]
+                    if next >= cur : break
+                    cur = next
+                    chain -= 1
+                }
+            }
+
+            if best_len >= 4 {
+                let ins_len = pos - lit_start
+                each 0 .. ins_len as k {
+                    lit_freqs[data[lit_start + k].to(uint)] += 1
+                }
+
+                let ins_code, _, _ = find_ins_code(ins_len)
+                let copy_code, _, _ = find_copy_code(best_len)
+
+                // Check distance ring buffer for short distance codes
+                let last_d = dist_rb[(dist_rb_idx - 1) & 3]
+                let can_zero = (best_dist == last_d) && (ins_code < 8) && (copy_code < 16)
+                let dcode: uint = 0
+                let dextra: uint = 0
+                let dbits: uint = 0
+
+                if !can_zero {
+                    if best_dist == last_d {
+                        dcode = 0
+                    } else if best_dist == dist_rb[(dist_rb_idx - 2) & 3] {
+                        dcode = 1
+                        dist_rb[dist_rb_idx & 3] = best_dist
+                        dist_rb_idx += 1
+                    } else if best_dist == dist_rb[(dist_rb_idx - 3) & 3] {
+                        dcode = 2
+                        dist_rb[dist_rb_idx & 3] = best_dist
+                        dist_rb_idx += 1
+                    } else if best_dist == dist_rb[(dist_rb_idx - 4) & 3] {
+                        dcode = 3
+                        dist_rb[dist_rb_idx & 3] = best_dist
+                        dist_rb_idx += 1
+                    } else {
+                        let dc, de, db = encode_distance_sym(best_dist)
+                        dcode = dc
+                        dextra = de
+                        dbits = db
+                        dist_rb[dist_rb_idx & 3] = best_dist
+                        dist_rb_idx += 1
+                    }
+                    dist_freqs[dcode] += 1
+                }
+
+                let cmd_code = combine_cmd_code(ins_code, copy_code, can_zero)
+                cmd_freqs[cmd_code] += 1
+
+                ws.cmds.append(BrCmd {
+                    lit_start: lit_start
+                    ins_len: ins_len
+                    copy_len: best_len
+                    dist: best_dist
+                    dcode: dcode.to(u16)
+                    dextra: dextra.to(u32)
+                    dbits: dbits.to(u8)
+                    dist_is_zero: can_zero
+                })
+
+                // Insert skipped bytes into hash chain (capped)
+                let ins_cap = best_len > 32 ? 32 : best_len
+                let k: uint = 1
+                while k < ins_cap && pos + k + 4 <= block_end {
+                    let p = pos + k
+                    let h = br_hash4(data, p)
+                    ws.prev[p & BR_CHAIN_MASK] = ws.head[h]
+                    ws.head[h] = p.to(i32)
+                    k += 1
+                }
+
+                pos += best_len
+                lit_start = pos
+            } else {
+                pos += 1
+            }
+        }
+
+        // Trailing literals without a copy (copy_len = 2 dummy, terminates after literals at meta_end)
+        if lit_start < block_end {
+            let ins_len = block_end - lit_start
+            each 0 .. ins_len as k {
+                lit_freqs[data[lit_start + k].to(uint)] += 1
+            }
+            let ins_code, _, _ = find_ins_code(ins_len)
+            let cmd_code = combine_cmd_code(ins_code, 0, false)
+            cmd_freqs[cmd_code] += 1
+            ws.cmds.append(BrCmd {
+                lit_start: lit_start
+                ins_len: ins_len
+                copy_len: 0
+                dist: 0
+                dcode: 0
+                dextra: 0
+                dbits: 0
+                dist_is_zero: false
+            })
+        }
+
+        // Build Huffman codes and encode into trial buffer to check whether compressed shrinks
+        let lit_lens: [u8 x 256] = { 0... }
+        let cmd_lens: [u8 x 704] = { 0... }
+        let dist_lens: [u8 x 64] = { 0... }
+        build_br_huff_lengths(lit_freqs, lit_lens, BR_MAX_HUFF_BITS)
+        build_br_huff_lengths(cmd_freqs, cmd_lens, BR_MAX_HUFF_BITS)
+        build_br_huff_lengths(dist_freqs, dist_lens, BR_MAX_HUFF_BITS)
+
+        let lit_codes: [u16 x 256] = { 0... }
+        let cmd_codes: [u16 x 704] = { 0... }
+        let dist_codes: [u16 x 64] = { 0... }
+        build_br_huff_codes(lit_lens, lit_codes, BR_MAX_HUFF_BITS)
+        build_br_huff_codes(cmd_lens, cmd_codes, BR_MAX_HUFF_BITS)
+        build_br_huff_codes(dist_lens, dist_codes, BR_MAX_HUFF_BITS)
+
+        let lit_single = 0
+        each 0 .. 256 as s { if lit_lens[s] > 0 : lit_single += 1 }
+        let cmd_single = 0
+        each 0 .. 704 as s { if cmd_lens[s] > 0 : cmd_single += 1 }
+        let dist_single = 0
+        each 0 .. 64 as s { if dist_lens[s] > 0 : dist_single += 1 }
+
+        // Estimate compressed size quickly: if almost no matches and block_len > 16, test or fall back
+        ws.trial_buf.clear()
+        let tbw = BrBitWriter { out: ws.trial_buf }
+        // Header: NBLTYPESL=1 (0), NBLTYPESI=1 (0), NBLTYPESD=1 (0), NPOSTFIX=0 (00), NDIRECT=0 (0000)
+        // Context mode L=0 (00), NTREESL=1 (0), NTREESD=1 (0) => 13 zero bits
+        tbw.write_bits(0, 13)
+        write_prefix_code(tbw, lit_lens, 256)
+        write_prefix_code(tbw, cmd_lens, 704)
+        write_prefix_code(tbw, dist_lens, 64)
+
+        each ws.cmds as c {
+            let ins_code, ins_extra, ins_ebits = find_ins_code(c.ins_len)
+            let copy_code: uint = 0
+            let copy_extra: uint = 0
+            let copy_ebits: uint = 0
+            if c.copy_len > 0 {
+                let cc, ce, cb = find_copy_code(c.copy_len)
+                copy_code = cc
+                copy_extra = ce
+                copy_ebits = cb
+            }
+            let cmd_code = combine_cmd_code(ins_code, copy_code, c.dist_is_zero)
+            if cmd_single > 1 {
+                tbw.write_bits(cmd_codes[cmd_code].to(u64), cmd_lens[cmd_code].to(uint))
+            }
+            if ins_ebits > 0 : tbw.write_bits(ins_extra.to(u64), ins_ebits)
+            if copy_ebits > 0 : tbw.write_bits(copy_extra.to(u64), copy_ebits)
+
+            each 0 .. c.ins_len as k {
+                let b = data[c.lit_start + k].to(uint)
+                if lit_single > 1 {
+                    tbw.write_bits(lit_codes[b].to(u64), lit_lens[b].to(uint))
+                }
+            }
+
+            if c.copy_len > 0 && !c.dist_is_zero {
+                let dc = c.dcode.to(uint)
+                if dist_single > 1 {
+                    tbw.write_bits(dist_codes[dc].to(u64), dist_lens[dc].to(uint))
+                }
+                if c.dbits > 0 : tbw.write_bits(c.dextra.to(u64), c.dbits.to(uint))
+            }
+        }
+
+        let comp_bits = ws.trial_buf.length * 8 + tbw.nbits
+        if comp_bits < block_len * 8 {
+            // Emit compressed meta-block
+            write_mlen_header(bw, block_len, is_last, false)
+            each 0 .. ws.trial_buf.length as i {
+                bw.write_bits(ws.trial_buf.get(i).to(u64), 8)
+            }
+            if tbw.nbits > 0 {
+                bw.write_bits(tbw.bits, tbw.nbits)
+            }
+        } else {
+            // Restore ring buffer state and emit uncompressed meta-block
+            dist_rb[0] = saved_rb[0]
+            dist_rb[1] = saved_rb[1]
+            dist_rb[2] = saved_rb[2]
+            dist_rb[3] = saved_rb[3]
+            dist_rb_idx = saved_rb_idx
+            write_mlen_header(bw, block_len, false, true)
+            bw.align_byte()
+            out.write(data.view(block_start, block_len))
+            if is_last {
+                bw.write_bits(3, 2) // ISLAST = 1, ISLASTEMPTY = 1
+            }
+        }
+
+        block_start = block_end
+    }
+
+    bw.flush()
+}
+
+/// Compresses `data` into the Brotli (RFC 7932) format.
++ fn compress(data: local &[u8], options: ?Options (null)) String {
+    let opts = options ?? Options {}
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_brotli_buf(data, out, opts)
+    return out.into_string()
+}
+
+/// Compresses `data` into the Brotli (RFC 7932) format written to `out` and returns bytes written.
++ fn compress_into(data: local &[u8], out: io.Writer, options: ?Options (null)) uint !io.IoError {
+    let opts = options ?? Options {}
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_brotli_buf(data, buf, opts)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_brotli_buf(data, tmp, opts)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}

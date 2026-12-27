@@ -1,0 +1,583 @@
+use valk.io
+
+// RFC 7932 Brotli decoder.
+
+local struct BrBitReader {
+    data: local &[u8]
+    pos: uint (0)
+    bits: u64 (0)
+    nbits: uint (0)
+}
+
+fn br_refill(br: local mut &BrBitReader, need: uint) !Error {
+    while br.*.nbits < need {
+        if br.*.pos >= br.*.data.length : throw .truncated
+        br.*.bits = br.*.bits | (br.*.data[br.*.pos].to(u64) << br.*.nbits.to(u64))
+        br.*.pos += 1
+        br.*.nbits += 8
+    }
+}
+
+fn br_read_bits(br: local mut &BrBitReader, n: uint) uint !Error $inline {
+    if n == 0 : return 0
+    if br.*.nbits < n : br_refill(br, n) !>
+    let mask = (1.to(u64) << n.to(u64)) - 1
+    let val = (br.*.bits & mask).to(uint)
+    br.*.bits = br.*.bits >> n.to(u64)
+    br.*.nbits -= n
+    return val
+}
+
+fn br_align_zero(br: local mut &BrBitReader) !Error {
+    let rem = br.*.nbits & 7
+    if rem > 0 {
+        let pad = br_read_bits(br, rem) !>
+        if pad != 0 : throw .invalid_input
+    }
+}
+
+fn br_decode_sym(br: local mut &BrBitReader, tree: BrHuffTree) uint !Error {
+    if tree.single : return tree.single_sym.to(uint)
+
+    // Fast path: 8-bit table lookup when >= 8 bits available
+    while br.*.nbits < BR_FAST_BITS && br.*.pos < br.*.data.length {
+        br.*.bits = br.*.bits | (br.*.data[br.*.pos].to(u64) << br.*.nbits.to(u64))
+        br.*.pos += 1
+        br.*.nbits += 8
+    }
+    if br.*.nbits >= BR_FAST_BITS {
+        let peek = (br.*.bits & (BR_FAST_SIZE - 1).to(u64)).to(uint)
+        let flen = tree.fast_len[peek].to(uint)
+        if flen > 0 {
+            br.*.bits = br.*.bits >> flen.to(u64)
+            br.*.nbits -= flen
+            return tree.fast_sym[peek].to(uint)
+        }
+    }
+
+    // Slow path: bit-by-bit canonical decode (1..15 bits)
+    let code: int = 0
+    let first: int = 0
+    let index: uint = 0
+    each 1 .. tree.max_len as len {
+        let bit = br_read_bits(br, 1) !>
+        code = (code << 1) | bit.to(int)
+        let count = tree.counts[len].to(int)
+        if code - count < first {
+            return tree.symbols[index + (code - first).to(uint)].to(uint)
+        }
+        index += count.to(uint)
+        first = (first + count) << 1
+    }
+    throw .invalid_input
+}
+
+fn decode_wbits(br: local mut &BrBitReader) uint !Error {
+    if (br_read_bits(br, 1) !>) == 0 : return 16
+    let n = br_read_bits(br, 3) !>
+    if n != 0 : return 17 + n
+    let m = br_read_bits(br, 3) !>
+    if m == 0 : return 17
+    if m == 1 : throw .unsupported // Large Window Brotli extension
+    return 8 + m
+}
+
+fn decode_var_uint8(br: local mut &BrBitReader) uint !Error {
+    if (br_read_bits(br, 1) !>) == 0 : return 0
+    let nbits = br_read_bits(br, 3) !>
+    if nbits == 0 : return 1
+    return (br_read_bits(br, nbits) !>) + (1.to(uint) << nbits)
+}
+
+fn decode_cl_code_len(br: local mut &BrBitReader) u8 !Error {
+    // Fixed RFC 7932 Section 3.5 table (LSB-first):
+    // 00->0, 01->4, 10->3, 011->2, 0111->1, 1111->5
+    let low2 = br_read_bits(br, 2) !>
+    if low2 == 0 : return 0
+    if low2 == 1 : return 4
+    if low2 == 2 : return 3
+    let b2 = br_read_bits(br, 1) !>
+    if b2 == 0 : return 2
+    let b3 = br_read_bits(br, 1) !>
+    if b3 == 0 : return 1
+    return 5
+}
+
+fn read_prefix_code(br: local mut &BrBitReader, alphabet_size: uint, tree: BrHuffTree) !Error {
+    let hskip = br_read_bits(br, 2) !>
+    if hskip == 1 {
+        // Simple prefix code (1..4 symbols)
+        let nsym = (br_read_bits(br, 2) !>) + 1
+        let abits = alphabet_bits(alphabet_size)
+        let syms: [u16 x 4] = { 0... }
+        each 0 .. nsym as i {
+            let s = br_read_bits(br, abits) !>
+            if s >= alphabet_size : throw .invalid_input
+            each 0 .. i as j {
+                if syms[j].to(uint) == s : throw .invalid_input
+            }
+            syms[i] = s.to(u16)
+        }
+
+        if nsym == 1 {
+            tree.set_single(syms[0])
+            return
+        }
+
+        let lens = Array[u8].new(alphabet_size)
+        each 0 .. alphabet_size as _ { lens.append(0) }
+
+        if nsym == 2 {
+            lens[syms[0].to(uint)] = 1
+            lens[syms[1].to(uint)] = 1
+        } else if nsym == 3 {
+            lens[syms[0].to(uint)] = 1
+            lens[syms[1].to(uint)] = 2
+            lens[syms[2].to(uint)] = 2
+        } else {
+            let tree_select = br_read_bits(br, 1) !>
+            if tree_select == 0 {
+                lens[syms[0].to(uint)] = 2
+                lens[syms[1].to(uint)] = 2
+                lens[syms[2].to(uint)] = 2
+                lens[syms[3].to(uint)] = 2
+            } else {
+                lens[syms[0].to(uint)] = 1
+                lens[syms[1].to(uint)] = 2
+                lens[syms[2].to(uint)] = 3
+                lens[syms[3].to(uint)] = 3
+            }
+        }
+        tree.build(lens) !>
+        return
+    }
+
+    // Complex prefix code (hskip == 0, 2, or 3)
+    let cl_lens: [u8 x 18] = { 0... }
+    let space: int = 32
+    let num_codes: uint = 0
+    let last_cl_sym: uint = 0
+
+    let i = hskip
+    while i < 18 && space > 0 {
+        let sym = br_cl_order[i].to(uint)
+        let v = decode_cl_code_len(br) !>
+        cl_lens[sym] = v
+        if v != 0 {
+            space -= 32 >> v.to(int)
+            num_codes += 1
+            last_cl_sym = sym
+        }
+        i += 1
+    }
+
+    if num_codes != 1 && space != 0 : throw .invalid_input
+
+    let cl_tree = BrHuffTree {}
+    if num_codes == 1 {
+        cl_tree.set_single(last_cl_sym.to(u16))
+    } else {
+        cl_tree.build(cl_lens) !>
+    }
+
+    let lens = Array[u8].new(alphabet_size)
+    each 0 .. alphabet_size as _ { lens.append(0) }
+
+    let sym: uint = 0
+    let prev_len: u8 = 8
+    let repeat: uint = 0
+    let repeat_code_len: u8 = 0
+    let rem_space: int = 32768
+
+    while sym < alphabet_size && rem_space > 0 {
+        let code = br_decode_sym(br, cl_tree) !>
+        if code < 16 {
+            repeat = 0
+            lens[sym] = code.to(u8)
+            sym += 1
+            if code != 0 {
+                prev_len = code.to(u8)
+                rem_space -= 32768 >> code.to(int)
+            }
+        } else {
+            let extra_bits: uint = code == 16 ? 2 : 3
+            let new_len: u8 = code == 16 ? prev_len : 0
+            if repeat_code_len != new_len {
+                repeat = 0
+                repeat_code_len = new_len
+            }
+            let old_repeat = repeat
+            if repeat > 0 {
+                repeat = (repeat - 2) << extra_bits
+            }
+            repeat += (br_read_bits(br, extra_bits) !>) + 3
+            let delta = repeat - old_repeat
+            if sym + delta > alphabet_size : throw .invalid_input
+            if repeat_code_len != 0 {
+                let dec = (32768 >> repeat_code_len.to(int)) * delta.to(int)
+                if dec > rem_space : throw .invalid_input
+                rem_space -= dec
+            }
+            each 0 .. delta as _ {
+                lens[sym] = repeat_code_len
+                sym += 1
+            }
+        }
+    }
+
+    if rem_space != 0 : throw .invalid_input
+    tree.build(lens) !>
+}
+
+fn decode_context_map(br: local mut &BrBitReader, map_size: uint, ntrees: uint) Array[u8] !Error {
+    let cmap = Array[u8].new(map_size)
+    each 0 .. map_size as _ { cmap.append(0) }
+
+    if ntrees <= 1 : return cmap
+
+    let use_rle = (br_read_bits(br, 1) !>) != 0
+    let max_run_bits: uint = use_rle ? ((br_read_bits(br, 4) !>) + 1) : 0
+
+    let tree = BrHuffTree {}
+    read_prefix_code(br, ntrees + max_run_bits, tree) !>
+
+    let i: uint = 0
+    while i < map_size {
+        let sym = br_decode_sym(br, tree) !>
+        if sym == 0 {
+            cmap[i] = 0
+            i += 1
+        } else if sym <= max_run_bits {
+            let run = (1.to(uint) << sym) + (br_read_bits(br, sym) !>)
+            if i + run > map_size : throw .invalid_input
+            each 0 .. run as _ {
+                cmap[i] = 0
+                i += 1
+            }
+        } else {
+            cmap[i] = (sym - max_run_bits).to(u8)
+            i += 1
+        }
+    }
+
+    let use_imtf = (br_read_bits(br, 1) !>) != 0
+    if use_imtf {
+        let mtf: [u8 x 256] = { 0... }
+        each 0 .. 256 as k { mtf[k] = k.to(u8) }
+        each 0 .. map_size as idx {
+            let pos = cmap[idx].to(uint)
+            let val = mtf[pos]
+            cmap[idx] = val
+            let k = pos
+            while k > 0 {
+                mtf[k] = mtf[k - 1]
+                k -= 1
+            }
+            mtf[0] = val
+        }
+    }
+
+    return cmap
+}
+
+fn decode_block_length(br: local mut &BrBitReader, tree: BrHuffTree) uint !Error {
+    let code = br_decode_sym(br, tree) !>
+    if code >= 26 : throw .invalid_input
+    let extra = br_blen_extra[code].to(uint)
+    return br_blen_base[code].to(uint) + (extra > 0 ? (br_read_bits(br, extra) !>) : 0)
+}
+
+struct BlockSwitcher {
+    ntypes: uint (1)
+    cur_type: uint (0)
+    prev_type: uint (1)
+    remaining: uint (16777216)
+    type_tree: BrHuffTree (BrHuffTree {})
+    len_tree: BrHuffTree (BrHuffTree {})
+}
+
+fn read_block_switcher(br: local mut &BrBitReader, ntypes: uint) BlockSwitcher !Error {
+    let sw = BlockSwitcher { ntypes: ntypes }
+    if ntypes > 1 {
+        read_prefix_code(br, ntypes + 2, sw.type_tree) !>
+        read_prefix_code(br, 26, sw.len_tree) !>
+        sw.remaining = decode_block_length(br, sw.len_tree) !>
+    }
+    return sw
+}
+
+fn switch_block(br: local mut &BrBitReader, sw: local mut &BlockSwitcher) !Error {
+    let code = br_decode_sym(br, sw.*.type_tree) !>
+    let next_type: uint = 0
+    if code == 0 {
+        next_type = sw.*.prev_type
+    } else if code == 1 {
+        next_type = sw.*.cur_type + 1
+        if next_type == sw.*.ntypes : next_type = 0
+    } else {
+        next_type = code - 2
+    }
+    sw.*.prev_type = sw.*.cur_type
+    sw.*.cur_type = next_type
+    sw.*.remaining = decode_block_length(br, sw.*.len_tree) !>
+}
+
+fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+    let br = BrBitReader { data: data }
+    let wbits = decode_wbits(&br) !>
+    let window_size: uint = (1.to(uint) << wbits) - 16
+    let out_start = out.length
+    let cap_limit = limit > uint.$max - out_start ? uint.$max : out_start + limit
+
+    // Distance ring buffer (RFC 7932 Section 4 initial values)
+    let dist_rb: [uint x 4] = { 16, 15, 11, 4 }
+    let dist_rb_idx: uint = 0
+
+    while true {
+        let is_last = (br_read_bits(&br, 1) !>) != 0
+        if is_last {
+            let is_last_empty = (br_read_bits(&br, 1) !>) != 0
+            if is_last_empty : break
+        }
+
+        let mnibbles_code = br_read_bits(&br, 2) !>
+        if mnibbles_code == 3 {
+            // Metadata block
+            let reserved = br_read_bits(&br, 1) !>
+            if reserved != 0 : throw .invalid_input
+            let mskipbytes = br_read_bits(&br, 2) !>
+            let mskiplen: uint = 0
+            if mskipbytes > 0 {
+                let raw = br_read_bits(&br, mskipbytes * 8) !>
+                if mskipbytes > 1 && (raw >> ((mskipbytes - 1) * 8)) == 0 : throw .invalid_input
+                mskiplen = raw + 1
+            }
+            br_align_zero(&br) !>
+            each 0 .. mskiplen as _ {
+                br_read_bits(&br, 8) !>
+            }
+            if is_last : break
+            continue
+        }
+
+        let mnibbles = mnibbles_code + 4
+        let raw_mlen = br_read_bits(&br, mnibbles * 4) !>
+        if mnibbles > 4 && (raw_mlen >> ((mnibbles - 1) * 4)) == 0 : throw .invalid_input
+        let mlen = raw_mlen + 1
+
+        if mlen > cap_limit - out.length : throw .too_large
+
+        let is_uncompressed = false
+        if !is_last {
+            is_uncompressed = (br_read_bits(&br, 1) !>) != 0
+        }
+
+        if is_uncompressed {
+            br_align_zero(&br) !>
+            // Fast path: drain any full bytes left in bit buffer, then bulk copy from data
+            let rem = mlen
+            while rem > 0 && br.nbits >= 8 {
+                let b = br_read_bits(&br, 8) !>
+                out.write_byte(b.to(u8))
+                rem -= 1
+            }
+            if rem > 0 {
+                if rem > data.length - br.pos : throw .truncated
+                out.write(data.view(br.pos, rem))
+                br.pos += rem
+            }
+            if is_last : break
+            continue
+        }
+
+        // Compressed meta-block
+        let nbltypes_l = (decode_var_uint8(&br) !>) + 1
+        let sw_l = read_block_switcher(&br, nbltypes_l) !>
+
+        let nbltypes_i = (decode_var_uint8(&br) !>) + 1
+        let sw_i = read_block_switcher(&br, nbltypes_i) !>
+
+        let nbltypes_d = (decode_var_uint8(&br) !>) + 1
+        let sw_d = read_block_switcher(&br, nbltypes_d) !>
+
+        let npostfix = br_read_bits(&br, 2) !>
+        let ndirect = (br_read_bits(&br, 4) !>) << npostfix
+        let postfix_mask: uint = (1.to(uint) << npostfix) - 1
+        let dist_alpha = 16 + ndirect + (48 << npostfix)
+
+        let ctx_modes = Array[u8].new(nbltypes_l)
+        each 0 .. nbltypes_l as _ {
+            ctx_modes.append((br_read_bits(&br, 2) !>).to(u8))
+        }
+
+        let ntrees_l = (decode_var_uint8(&br) !>) + 1
+        let cmap_l = decode_context_map(&br, nbltypes_l * 64, ntrees_l) !>
+
+        let ntrees_d = (decode_var_uint8(&br) !>) + 1
+        let cmap_d = decode_context_map(&br, nbltypes_d * 4, ntrees_d) !>
+
+        let lit_trees = Array[BrHuffTree].new(ntrees_l)
+        each 0 .. ntrees_l as _ {
+            let t = BrHuffTree {}
+            read_prefix_code(&br, 256, t) !>
+            lit_trees.append(t)
+        }
+
+        let cmd_trees = Array[BrHuffTree].new(nbltypes_i)
+        each 0 .. nbltypes_i as _ {
+            let t = BrHuffTree {}
+            read_prefix_code(&br, 704, t) !>
+            cmd_trees.append(t)
+        }
+
+        let dist_trees = Array[BrHuffTree].new(ntrees_d)
+        each 0 .. ntrees_d as _ {
+            let t = BrHuffTree {}
+            read_prefix_code(&br, dist_alpha, t) !>
+            dist_trees.append(t)
+        }
+
+        // Main command decode loop
+        let meta_end = out.length + mlen
+        while out.length < meta_end {
+            if sw_i.remaining == 0 {
+                switch_block(&br, &sw_i) !>
+            }
+            sw_i.remaining -= 1
+
+            let cmd = br_decode_sym(&br, cmd_trees[sw_i.cur_type]) !>
+            let range_idx = cmd >> 6
+            let dist_is_zero = range_idx < 2
+            let ins_code = br_cmd_ins_off[range_idx].to(uint) + ((cmd >> 3) & 7)
+            let copy_code = br_cmd_copy_off[range_idx].to(uint) + (cmd & 7)
+
+            let ins_extra = br_ins_extra[ins_code].to(uint)
+            let ins_len = br_ins_base[ins_code].to(uint) + (ins_extra > 0 ? (br_read_bits(&br, ins_extra) !>) : 0)
+
+            let copy_extra = br_copy_extra[copy_code].to(uint)
+            let copy_len = br_copy_base[copy_code].to(uint) + (copy_extra > 0 ? (br_read_bits(&br, copy_extra) !>) : 0)
+
+            if ins_len > meta_end - out.length : throw .invalid_input
+
+            // Emit literals
+            each 0 .. ins_len as _ {
+                if sw_l.remaining == 0 {
+                    switch_block(&br, &sw_l) !>
+                }
+                sw_l.remaining -= 1
+
+                let written_total = out.length - out_start
+                let p1: u8 = written_total >= 1 ? out.get(out.length - 1) : 0
+                let p2: u8 = written_total >= 2 ? out.get(out.length - 2) : 0
+                let ctx = literal_context(ctx_modes[sw_l.cur_type], p1, p2)
+                let ltree_idx = cmap_l[sw_l.cur_type * 64 + ctx].to(uint)
+                let lit = br_decode_sym(&br, lit_trees[ltree_idx]) !>
+                out.write_byte(lit.to(u8))
+            }
+
+            if out.length >= meta_end : break
+
+            // Decode distance
+            let distance: uint = 0
+            let push_rb = true
+
+            if dist_is_zero {
+                distance = dist_rb[(dist_rb_idx - 1) & 3]
+                push_rb = false
+            } else {
+                if sw_d.remaining == 0 {
+                    switch_block(&br, &sw_d) !>
+                }
+                sw_d.remaining -= 1
+
+                let dctx: uint = copy_len >= 5 ? 3 : (copy_len - 2)
+                let dtree_idx = cmap_d[sw_d.cur_type * 4 + dctx].to(uint)
+                let dcode = br_decode_sym(&br, dist_trees[dtree_idx]) !>
+
+                if dcode < 16 {
+                    let rb_off = br_dist_short_idx[dcode].to(uint)
+                    let base_d = dist_rb[(dist_rb_idx - 1 - rb_off) & 3]
+                    let delta = br_dist_short_off[dcode].to(int)
+                    let signed_d = base_d.to(int) + delta
+                    if signed_d <= 0 : throw .invalid_input
+                    distance = signed_d.to(uint)
+                    if dcode == 0 : push_rb = false
+                } else if dcode < 16 + ndirect {
+                    distance = dcode - 15
+                } else {
+                    let adj = dcode - 16 - ndirect
+                    let ndistbits = 1 + (adj >> (npostfix + 1))
+                    let hcode = adj >> npostfix
+                    let lcode = adj & postfix_mask
+                    let offset = ((2 + (hcode & 1)) << ndistbits) - 4
+                    let extra = br_read_bits(&br, ndistbits) !>
+                    distance = ((offset + extra) << npostfix) + lcode + ndirect + 1
+                }
+            }
+
+            let written_total = out.length - out_start
+            let max_backward = written_total < window_size ? written_total : window_size
+
+            if distance <= max_backward {
+                if push_rb {
+                    dist_rb[dist_rb_idx & 3] = distance
+                    dist_rb_idx += 1
+                }
+                if copy_len > meta_end - out.length : throw .invalid_input
+                let mstart = out.length - distance
+                if distance == 1 {
+                    out.fill(out.get(mstart), copy_len)
+                } else {
+                    out.ensure_capacity(out.length + copy_len)
+                    each 0 .. copy_len as i {
+                        out.write_byte(out.get(mstart + i))
+                    }
+                }
+            } else {
+                // Static dictionary reference (never pushed to distance ring buffer)
+                if copy_len < 4 || copy_len > 24 : throw .invalid_input
+                let idx = distance - max_backward - 1
+                let nbits = br_dict_size_bits[copy_len].to(uint)
+                let word_id = idx & ((1.to(uint) << nbits) - 1)
+                let tr_id = idx >> nbits
+                apply_dict_word(out, copy_len, word_id, tr_id, meta_end) !>
+            }
+        }
+
+        if is_last : break
+    }
+
+    // Trailing padding bits in final byte must be zero
+    br_align_zero(&br) !>
+}
+
+/// Decompresses a Brotli (RFC 7932) stream.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let init = data.length * 4 + 64
+    if max_size > 0 && init > max_size : init = max_size
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    let out = ByteBuffer.new(init)
+    decompress_brotli_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a Brotli (RFC 7932) stream into `out` and returns the number of bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            decompress_brotli_buf(data, buf, limit) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length * 4 + 64)
+            decompress_brotli_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}

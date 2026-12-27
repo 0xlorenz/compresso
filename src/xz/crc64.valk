@@ -1,0 +1,29 @@
+use valk.sync
+
+// CRC-64 ECMA-182 (reflected polynomial 0xC96C5795D7870F42) used by the XZ container format.
+
+@shared xz_crc64_table: [u64 x 256] (@undefined)
+shared xz_crc64_once: sync.Once (.{})
+
+fn xz_crc64_init() {
+    each 0 .. 256 as i {
+        let c = i.to(u64)
+        each 0 .. 8 as _ {
+            c = (c & 1) != 0 ? ((c >> 1) ^ 0xC96C5795D7870F42.to(u64)) : (c >> 1)
+        }
+        xz_crc64_table[i] = c
+    }
+}
+
+/// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams).
+///
+/// Pass the previous result as `crc` to compute a running checksum across chunks.
++ fn crc64(data: local &[u8], crc: u64 (0)) u64 {
+    xz_crc64_once.call(fn() => xz_crc64_init())
+    let c = crc ^ u64.$max
+    each 0 .. data.length as i {
+        let idx = ((c ^ data[i].to(u64)) & 0xff).to(uint)
+        c = xz_crc64_table[idx] ^ (c >> 8)
+    }
+    return c ^ u64.$max
+}

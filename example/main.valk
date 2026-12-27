@@ -1,0 +1,57 @@
+use compresso.lz4
+use compresso.snappy
+use compresso.brotli
+use compresso.lzma
+use compresso.xz
+use compresso.bzip2
+use compresso.lzw
+use compresso.lzo
+use compresso.deflate64
+
+fn main() {
+    let unit = "The quick brown fox jumps over the lazy dog. Compresso pure Valk compression suite! 0123456789\n"
+    let buf = ByteBuffer.new(unit.bytes * 200)
+    each 0 .. 200 as i {
+        buf.write(unit)
+        buf.write_uint_ascii(i)
+        buf.write_byte('\n')
+    }
+    let sample = buf.into_string()
+    println("Input size: %{sample.bytes} bytes\n")
+
+    let c_lz4 = lz4.compress(sample)
+    assert((lz4.decompress(c_lz4) !!) == sample)
+    println("lz4 (frame) : %{c_lz4.bytes} bytes")
+
+    let c_snappy = snappy.compress(sample)
+    assert((snappy.decompress(c_snappy) !!) == sample)
+    println("snappy      : %{c_snappy.bytes} bytes")
+
+    let c_lzo = lzo.compress(sample)
+    assert((lzo.decompress(c_lzo) !!) == sample)
+    println("lzo (1x)    : %{c_lzo.bytes} bytes")
+
+    let c_lzw = lzw.compress(sample, lzw.tiff_options()) !!
+    assert((lzw.decompress(c_lzw, lzw.tiff_options()) !!) == sample)
+    println("lzw (TIFF)  : %{c_lzw.bytes} bytes")
+
+    let c_d64 = deflate64.compress(sample)
+    assert((deflate64.decompress(c_d64) !!) == sample)
+    println("deflate64   : %{c_d64.bytes} bytes")
+
+    let c_br = brotli.compress(sample)
+    assert((brotli.decompress(c_br) !!) == sample)
+    println("brotli      : %{c_br.bytes} bytes")
+
+    let c_bz2 = bzip2.compress(sample)
+    assert((bzip2.decompress(c_bz2) !!) == sample)
+    println("bzip2       : %{c_bz2.bytes} bytes")
+
+    let c_lzma = lzma.compress(sample) !!
+    assert((lzma.decompress(c_lzma) !!) == sample)
+    println("lzma        : %{c_lzma.bytes} bytes")
+
+    let c_xz = xz.compress(sample) !!
+    assert((xz.decompress(c_xz) !!) == sample)
+    println("xz          : %{c_xz.bytes} bytes")
+}

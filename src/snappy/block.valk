@@ -1,0 +1,411 @@
+use valk.io
+use valk.mem
+
+// Google Snappy raw block format.
+
+value SNAPPY_BLOCK_SIZE (65536)
+value SNAPPY_MAX_HASH_SIZE (16384)
+
+fn read_u32_le(data: local &[u8], off: uint) u32 $inline {
+    return data[off].to(u32)
+        | (data[off + 1].to(u32) << 8)
+        | (data[off + 2].to(u32) << 16)
+        | (data[off + 3].to(u32) << 24)
+}
+
+fn write_u16_le(out: ByteBuffer, v: u16) $inline {
+    out.write_byte((v & 0xff).to(u8))
+    out.write_byte(((v >> 8) & 0xff).to(u8))
+}
+
+fn write_varint(out: ByteBuffer, val: uint) {
+    let v = val
+    while v >= 0x80 {
+        out.write_byte(((v & 0x7f) | 0x80).to(u8))
+        v = v >> 7
+    }
+    out.write_byte(v.to(u8))
+}
+
+fn read_varint(data: local &[u8]) (uint, uint) !Error {
+    let val: uint = 0
+    let shift: uint = 0
+    let i: uint = 0
+    while i < data.length && i < 5 {
+        let b = data[i].to(uint)
+        if i == 4 && b > 0x0f : throw .invalid_input
+        val = val | ((b & 0x7f) << shift)
+        i += 1
+        if (b & 0x80) == 0 : return (val, i)
+        shift += 7
+    }
+    if i >= 5 : throw .invalid_input
+    throw .truncated
+}
+
+fn emit_literal(out: ByteBuffer, lit: local &[u8]) {
+    let n = lit.length
+    if n == 0 : return
+    let nm1 = n - 1
+    if nm1 < 60 {
+        out.write_byte((nm1 << 2).to(u8))
+    } else if nm1 < 256 {
+        out.write_byte((60 << 2).to(u8))
+        out.write_byte(nm1.to(u8))
+    } else if nm1 < 65536 {
+        out.write_byte((61 << 2).to(u8))
+        out.write_byte((nm1 & 0xff).to(u8))
+        out.write_byte(((nm1 >> 8) & 0xff).to(u8))
+    } else if nm1 < 16777216 {
+        out.write_byte((62 << 2).to(u8))
+        out.write_byte((nm1 & 0xff).to(u8))
+        out.write_byte(((nm1 >> 8) & 0xff).to(u8))
+        out.write_byte(((nm1 >> 16) & 0xff).to(u8))
+    } else {
+        out.write_byte((63 << 2).to(u8))
+        out.write_byte((nm1 & 0xff).to(u8))
+        out.write_byte(((nm1 >> 8) & 0xff).to(u8))
+        out.write_byte(((nm1 >> 16) & 0xff).to(u8))
+        out.write_byte(((nm1 >> 24) & 0xff).to(u8))
+    }
+    out.write(lit)
+}
+
+fn emit_copy_chunk(out: ByteBuffer, offset: uint, len: uint) {
+    if len <= 11 && len >= 4 && offset < 2048 {
+        let tag = 1 | ((len - 4) << 2) | ((offset >> 8) << 5)
+        out.write_byte(tag.to(u8))
+        out.write_byte((offset & 0xff).to(u8))
+    } else {
+        let tag = 2 | ((len - 1) << 2)
+        out.write_byte(tag.to(u8))
+        write_u16_le(out, offset.to(u16))
+    }
+}
+
+fn emit_copy(out: ByteBuffer, offset: uint, len: uint) {
+    let rem = len
+    while rem >= 68 {
+        emit_copy_chunk(out, offset, 64)
+        rem -= 64
+    }
+    if rem > 64 {
+        emit_copy_chunk(out, offset, 60)
+        rem -= 60
+    }
+    if rem > 0 {
+        emit_copy_chunk(out, offset, rem)
+    }
+}
+
+fn compress_fragment(src: local &[u8], out: ByteBuffer) {
+    let len = src.length
+    if len < 15 {
+        emit_literal(out, src)
+        return
+    }
+
+    let table_bits: uint = 8
+    let table_size: uint = 256
+    while table_size < SNAPPY_MAX_HASH_SIZE && table_size < len {
+        table_size = table_size << 1
+        table_bits += 1
+    }
+    let shift: u32 = (32 - table_bits).to(u32)
+
+    let table: [u16 x 16384] = { 0... }
+    let ip_limit = len - 15
+    let next_emit: uint = 0
+    let ip: uint = 1
+
+    while ip <= ip_limit {
+        let skip: uint = 32
+        let candidate: uint = 0
+        let found = false
+
+        while ip <= ip_limit {
+            let v = read_u32_le(src, ip)
+            let h = ((v * 0x1e35a7bd) >> shift).to(uint)
+            let prev = table[h].to(uint)
+            table[h] = ip.to(u16)
+            if prev < ip && read_u32_le(src, prev) == v {
+                candidate = prev
+                found = true
+                break
+            }
+            let step = skip >> 5
+            skip += 1
+            ip += step
+        }
+
+        if !found : break
+
+        // Emit preceding literals
+        if ip > next_emit {
+            emit_literal(out, src.view(next_emit, ip - next_emit))
+        }
+
+        // Emit match and immediately check for consecutive matches
+        while true {
+            let matched: uint = 4
+            while ip + matched < len && src[ip + matched] == src[candidate + matched] {
+                matched += 1
+            }
+            let offset = ip - candidate
+            emit_copy(out, offset, matched)
+            ip += matched
+            next_emit = ip
+
+            if ip >= ip_limit : break
+
+            let prev_v = read_u32_le(src, ip - 1)
+            table[((prev_v * 0x1e35a7bd) >> shift).to(uint)] = (ip - 1).to(u16)
+
+            let cur_v = read_u32_le(src, ip)
+            let cur_h = ((cur_v * 0x1e35a7bd) >> shift).to(uint)
+            let prev = table[cur_h].to(uint)
+            table[cur_h] = ip.to(u16)
+            if prev < ip && read_u32_le(src, prev) == cur_v {
+                candidate = prev
+                continue
+            }
+            ip += 1
+            break
+        }
+    }
+
+    if next_emit < len {
+        emit_literal(out, src.view(next_emit, len - next_emit))
+    }
+}
+
+fn compress_block_buf(data: local &[u8], out: ByteBuffer) {
+    write_varint(out, data.length)
+    let off: uint = 0
+    while off < data.length {
+        let take = data.length - off
+        if take > SNAPPY_BLOCK_SIZE : take = SNAPPY_BLOCK_SIZE
+        compress_fragment(data.view(off, take), out)
+        off += take
+    }
+}
+
+fn decompress_block_buf(data: local &[u8], out: ByteBuffer, limit: uint) uint !Error {
+    let expected_len, header_bytes = read_varint(data) !>
+    if expected_len > limit : throw .too_large
+
+    let out_start = out.length
+    out.ensure_capacity(out_start + expected_len)
+
+    let ip = header_bytes
+    let len = data.length
+
+    while ip < len {
+        let tag = data[ip].to(uint)
+        ip += 1
+        let kind = tag & 0x03
+
+        if kind == 0 {
+            // Literal
+            let lit_len: uint = 0
+            let len_bits = tag >> 2
+            if len_bits < 60 {
+                lit_len = len_bits + 1
+            } else {
+                let extra = len_bits - 59
+                if extra > len - ip : throw .truncated
+                let n: uint = 0
+                each 0 .. extra as j {
+                    n = n | (data[ip + j].to(uint) << (j * 8))
+                }
+                ip += extra
+                if n == uint.$max : throw .invalid_input
+                lit_len = n + 1
+            }
+            if lit_len > len - ip : throw .truncated
+            let written = out.length - out_start
+            if lit_len > expected_len - written : throw .invalid_input
+            out.write(data.view(ip, lit_len))
+            ip += lit_len
+        } else {
+            let match_len: uint = 0
+            let offset: uint = 0
+            if kind == 1 {
+                if ip >= len : throw .truncated
+                match_len = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xe0) << 3) | data[ip].to(uint)
+                ip += 1
+            } else if kind == 2 {
+                if len - ip < 2 : throw .truncated
+                match_len = (tag >> 2) + 1
+                offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+                ip += 2
+            } else {
+                if len - ip < 4 : throw .truncated
+                match_len = (tag >> 2) + 1
+                offset = read_u32_le(data, ip).to(uint)
+                ip += 4
+            }
+
+            let written = out.length - out_start
+            if offset == 0 || offset > written : throw .invalid_input
+            if match_len > expected_len - written : throw .invalid_input
+
+            let match_start = out.length - offset
+            if offset == 1 {
+                out.fill(out.get(match_start), match_len)
+            } else {
+                each 0 .. match_len as i {
+                    out.write_byte(out.get(match_start + i))
+                }
+            }
+        }
+    }
+
+    let produced = out.length - out_start
+    if produced != expected_len : throw .truncated
+    return produced
+}
+
+/// Returns the worst-case Snappy raw block compressed size for `input_size` bytes.
++ fn max_compressed_size(input_size: uint) uint {
+    return 32 + input_size + (input_size / 6)
+}
+
+/// Reads and returns the uncompressed length from a Snappy raw block header without decompressing.
++ fn decompressed_length(data: local &[u8]) uint !Error {
+    let len, _ = read_varint(data) !>
+    return len
+}
+
+/// Compresses `data` into the raw Snappy block format.
++ fn compress(data: local &[u8]) String {
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_block_buf(data, out)
+    return out.into_string()
+}
+
+/// Compresses `data` into the raw Snappy block format written to `out` and returns bytes written.
++ fn compress_into(data: local &[u8], out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_block_buf(data, buf)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_block_buf(data, tmp)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Decompresses a raw Snappy block.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    let expected, _ = read_varint(data) !>
+    if expected > limit : throw .too_large
+    let out = ByteBuffer.new(expected)
+    decompress_block_buf(data, out, limit) !>
+    return out.into_string()
+}
+
+/// Decompresses a raw Snappy block directly into `dst` with zero heap allocation, returning bytes written.
+///
+/// Throws `.too_large` if the decompressed output exceeds `dst.length`.
++ fn decompress_in(data: local &[u8], dst: local mut &[u8]) uint !Error {
+    let expected_len, header_bytes = read_varint(data) !>
+    if expected_len > dst.length : throw .too_large
+
+    let ip = header_bytes
+    let op: uint = 0
+    let len = data.length
+
+    while ip < len {
+        let tag = data[ip].to(uint)
+        ip += 1
+        let kind = tag & 0x03
+
+        if kind == 0 {
+            let lit_len: uint = 0
+            let len_bits = tag >> 2
+            if len_bits < 60 {
+                lit_len = len_bits + 1
+            } else {
+                let extra = len_bits - 59
+                if extra > len - ip : throw .truncated
+                let n: uint = 0
+                each 0 .. extra as j {
+                    n = n | (data[ip + j].to(uint) << (j * 8))
+                }
+                ip += extra
+                if n == uint.$max : throw .invalid_input
+                lit_len = n + 1
+            }
+            if lit_len > len - ip : throw .truncated
+            if lit_len > expected_len - op : throw .invalid_input
+            mem.copy(data.view(ip, lit_len), dst.view(op, lit_len))
+            ip += lit_len
+            op += lit_len
+        } else {
+            let match_len: uint = 0
+            let offset: uint = 0
+            if kind == 1 {
+                if ip >= len : throw .truncated
+                match_len = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xe0) << 3) | data[ip].to(uint)
+                ip += 1
+            } else if kind == 2 {
+                if len - ip < 2 : throw .truncated
+                match_len = (tag >> 2) + 1
+                offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+                ip += 2
+            } else {
+                if len - ip < 4 : throw .truncated
+                match_len = (tag >> 2) + 1
+                offset = read_u32_le(data, ip).to(uint)
+                ip += 4
+            }
+
+            if offset == 0 || offset > op : throw .invalid_input
+            if match_len > expected_len - op : throw .invalid_input
+
+            let match_start = op - offset
+            if offset >= match_len {
+                mem.copy(dst.view(match_start, match_len), dst.view(op, match_len))
+            } else if offset == 1 {
+                mem.fill(dst.view(op, match_len), dst[match_start])
+            } else {
+                each 0 .. match_len as i {
+                    dst[op + i] = dst[match_start + i]
+                }
+            }
+            op += match_len
+        }
+    }
+
+    if op != expected_len : throw .truncated
+    return op
+}
+
+/// Decompresses a raw Snappy block into `out` and returns the number of bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    let limit = max_size == 0 ? uint.$max : max_size
+    match out {
+        ByteBuffer as buf => {
+            return decompress_block_buf(data, buf, limit) !>
+        }
+        default => {
+            let expected, _ = read_varint(data) !>
+            if expected > limit : throw .too_large
+            let tmp = ByteBuffer.new(expected)
+            let n = decompress_block_buf(data, tmp, limit) !>
+            io.write_all(out, tmp) !>
+            return n
+        }
+    }
+}

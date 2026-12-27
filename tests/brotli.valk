@@ -1,0 +1,44 @@
+use compresso.brotli
+
+test "brotli: round-trips across qualities, window sizes, and payloads" {
+    let inputs = Array[String]{
+        "",
+        "a",
+        "hello brotli world!",
+        make_rle('R', 8000),
+        make_text(400),
+        make_pseudo_random(8192)
+    }
+
+    let qualities: [uint x 4] = { 0, 1, 4, 9 }
+    each qualities as q {
+        each inputs as src {
+            let comp = brotli.compress(src, brotli.Options { quality: q, lgwin: 22 })
+            let dec = brotli.decompress(comp) !!
+            assert(dec == src)
+        }
+    }
+
+    // Small window lgwin = 10 (1008 bytes) and lgwin = 16
+    let text = make_text(100)
+    let c10 = brotli.compress(text, brotli.Options { quality: 4, lgwin: 10 })
+    assert((brotli.decompress(c10) !!) == text)
+    let c16 = brotli.compress(text, brotli.Options { quality: 4, lgwin: 16 })
+    assert((brotli.decompress(c16) !!) == text)
+}
+
+test "brotli: _into and error handling" {
+    let src = make_text(80)
+    let cbuf = ByteBuffer.new()
+    brotli.compress_into(src, cbuf) !!
+    let dbuf = ByteBuffer.new()
+    let dn = brotli.decompress_into(cbuf, dbuf) !!
+    assert(dn == src.bytes)
+    assert(dbuf.to_string() == src)
+
+    let got_lim = false
+    brotli.decompress(cbuf, 20) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+}

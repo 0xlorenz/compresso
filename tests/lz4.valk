@@ -1,0 +1,153 @@
+use compresso.lz4
+
+test "lz4: xxh32 known test vectors" {
+    assert(lz4.xxh32("") == 0x02CC5D05)
+    assert(lz4.xxh32("", 0x9E3779B1) == 0x36B78AE7)
+    assert(lz4.xxh32("a") == 0x550D7456)
+    assert(lz4.xxh32("123456789") == 0x937BAD67)
+
+    // Streaming matches one-shot across arbitrary chunk boundaries
+    let data = make_text(20)
+    let h = lz4.XxHash32.new(0)
+    let off: uint = 0
+    while off < data.bytes {
+        let take = data.bytes - off
+        if take > 13 : take = 13
+        h.update(data.view(off, take))
+        off += take
+    }
+    assert(h.digest() == lz4.xxh32(data))
+}
+
+test "lz4: raw block round-trips and zero-alloc _in APIs" {
+    let inputs = Array[String]{
+        "",
+        "a",
+        "hello world!",
+        make_rle('Z', 5000),
+        make_text(200),
+        make_pseudo_random(8192)
+    }
+
+    each inputs as src {
+        let comp = lz4.compress_block(src)
+        assert(comp.bytes <= lz4.max_compressed_size(src.bytes))
+        let dec = lz4.decompress_block(comp) !!
+        assert(dec == src)
+
+        // _into API
+        let cbuf = ByteBuffer.new()
+        let cn = lz4.compress_block_into(src, cbuf) !!
+        assert(cn == comp.bytes)
+        let dbuf = ByteBuffer.new()
+        let dn = lz4.decompress_block_into(cbuf, dbuf) !!
+        assert(dn == src.bytes)
+        assert(dbuf.to_string() == src)
+
+        // _in zero-alloc API
+        let cspace = ByteBuffer.new(lz4.max_compressed_size(src.bytes))
+        cspace.resize(lz4.max_compressed_size(src.bytes))
+        let clen = lz4.compress_block_in(src, cspace.view(0, cspace.length)) !!
+        let dspace = ByteBuffer.new(src.bytes + 1)
+        dspace.resize(src.bytes + 1)
+        let dlen = lz4.decompress_block_in(cspace.view(0, clen), dspace.view(0, dspace.length)) !!
+        assert(dlen == src.bytes)
+        assert(dspace.range(0, dlen) == src)
+    }
+}
+
+test "lz4: frame format options, concatenation, skippable, and streaming" {
+    let payload = make_text(1500) // ~130 KiB (multi-block at kb64)
+
+    let opts = lz4.FrameOptions {
+        block_max_size: lz4.BlockMaxSize.kb64
+        block_checksum: true
+        content_checksum: true
+        content_size: true
+    }
+    let framed = lz4.compress(payload, opts)
+    assert(framed.bytes < payload.bytes)
+    assert((lz4.decompress(framed) !!) == payload)
+
+    // Concatenated frames + skippable frame
+    let f1 = lz4.compress("first part ")
+    let f2 = lz4.compress("second part!")
+    let concat = ByteBuffer.new()
+    concat.write(f1)
+    // Skippable frame (magic 0x184D2A50, size 4, payload "SKIP")
+    concat.write_byte(0x50)
+    concat.write_byte(0x2a)
+    concat.write_byte(0x4d)
+    concat.write_byte(0x18)
+    concat.write_byte(4)
+    concat.write_byte(0)
+    concat.write_byte(0)
+    concat.write_byte(0)
+    concat.write("SKIP")
+    concat.write(f2)
+    assert((lz4.decompress(concat) !!) == "first part second part!")
+
+    // Streaming Compressor + Decompressor + reset()
+    let wire = ByteBuffer.new()
+    let enc = lz4.Compressor.new(wire, opts)
+    let off: uint = 0
+    while off < payload.bytes {
+        let take = payload.bytes - off
+        if take > 4099 : take = 4099
+        enc.write(payload.view(off, take)) !!
+        off += take
+    }
+    enc.close() !!
+
+    assert((lz4.decompress(wire) !!) == payload)
+
+    let dec = lz4.Decompressor.new(wire.reader())
+    let out = ByteBuffer.new()
+    let tmp: [u8 x 1024] = { 0... }
+    let tmp_s: local &[u8] = tmp
+    while true {
+        let n = dec.read(tmp) !!
+        if n == 0 : break
+        out.write(tmp_s.view(0, n))
+    }
+    assert(out.to_string() == payload)
+
+    // Reuse via reset()
+    let wire2 = ByteBuffer.new()
+    enc.reset(wire2)
+    enc.write("reused stream") !!
+    enc.close() !!
+    dec.reset(wire2.reader())
+    let n2 = dec.read(tmp) !!
+    let reused = ByteBuffer.new()
+    reused.write(tmp_s.view(0, n2))
+    assert(reused.into_string() == "reused stream")
+}
+
+test "lz4: error handling" {
+    let comp = lz4.compress("hello world hello world hello world")
+
+    // Corrupted content checksum
+    let bad_cc = ByteBuffer.new()
+    bad_cc.write(comp)
+    bad_cc.set(bad_cc.length - 1, bad_cc.get(bad_cc.length - 1) ^ 0xff)
+    let ok_cc = false
+    lz4.decompress(bad_cc) ! {
+        if E == .checksum : ok_cc = true
+    }
+    assert(ok_cc)
+
+    // Truncated frame
+    let ok_trunc = false
+    lz4.decompress(comp.view(0, 6)) ! {
+        if E == .truncated : ok_trunc = true
+    }
+    assert(ok_trunc)
+
+    // max_size bomb limit
+    let ok_limit = false
+    lz4.decompress(comp, 10) ! {
+        if E == .too_large : ok_limit = true
+    }
+    assert(ok_limit)
+}

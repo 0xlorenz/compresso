@@ -1,0 +1,442 @@
+use valk.io
+
+// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) encoder.
+
+value D64_HASH_BITS (15)
+value D64_HASH_SIZE (32768)
+value D64_WINDOW_MASK (65535)
+value D64_BLOCK_SYMBOLS (32768)
+
+class BitWriter {
+    out: ByteBuffer
+    bits: u64 (0)
+    nbits: uint (0)
+
+    fn write_bits(val: u32, count: uint) {
+        if count == 0 : return
+        this.bits = this.bits | (val.to(u64) << this.nbits.to(u64))
+        this.nbits += count
+        while this.nbits >= 8 {
+            this.out.write_byte((this.bits & 0xff).to(u8))
+            this.bits = this.bits >> 8
+            this.nbits -= 8
+        }
+    }
+
+    fn flush_byte() {
+        if this.nbits > 0 {
+            this.out.write_byte((this.bits & 0xff).to(u8))
+            this.bits = 0
+            this.nbits = 0
+        }
+    }
+}
+
+fn d64_hash3(data: local &[u8], pos: uint) uint $inline {
+    let v = (data[pos].to(u32) << 16) | (data[pos + 1].to(u32) << 8) | data[pos + 2].to(u32)
+    return ((v * 2654435761) >> (32 - D64_HASH_BITS)).to(uint)
+}
+
+fn length_to_code(mlen: uint) (uint, uint, uint) {
+    // Returns (symbol 257..285, extra_val, extra_bits)
+    if mlen >= 258 {
+        return (285, mlen - 3, 16)
+    }
+    let idx: uint = 0
+    while idx < 27 {
+        let next_base = len_base(idx + 1)
+        if mlen < next_base : break
+        idx += 1
+    }
+    return (257 + idx, mlen - len_base(idx), len_extra(idx))
+}
+
+fn dist_to_code(dist: uint) (uint, uint, uint) {
+    // Returns (code 0..31, extra_val, extra_bits)
+    let code: uint = 0
+    while code < 31 {
+        let next_base = dist_base(code + 1)
+        if dist < next_base : break
+        code += 1
+    }
+    return (code, dist - dist_base(code), dist_extra(code))
+}
+
+struct Token {
+    // dist == 0 => literal (val = byte); dist > 0 => match (val = length, dist = distance)
+    val: u32
+    dist: u32
+}
+
+fn write_stored_blocks(bw: BitWriter, data: local &[u8], final: bool) {
+    if data.length == 0 {
+        bw.write_bits(final ? 1 : 0, 1)
+        bw.write_bits(0, 2)
+        bw.flush_byte()
+        bw.out.write_byte(0)
+        bw.out.write_byte(0)
+        bw.out.write_byte(0xff)
+        bw.out.write_byte(0xff)
+        return
+    }
+    let off: uint = 0
+    while off < data.length {
+        let take = data.length - off
+        if take > 65535 : take = 65535
+        let is_last = final && (off + take == data.length)
+        bw.write_bits(is_last ? 1 : 0, 1)
+        bw.write_bits(0, 2)
+        bw.flush_byte()
+        let blen = take.to(u16)
+        let nlen = blen ^ 0xffff
+        bw.out.write_byte((blen & 0xff).to(u8))
+        bw.out.write_byte((blen >> 8).to(u8))
+        bw.out.write_byte((nlen & 0xff).to(u8))
+        bw.out.write_byte((nlen >> 8).to(u8))
+        bw.out.write(data.view(off, take))
+        off += take
+    }
+}
+
+fn encode_rle_lengths(all_lens: local &[u8], out_syms: Array[u8], out_extra: Array[u8]) {
+    let n = all_lens.length
+    let i: uint = 0
+    while i < n {
+        let cur = all_lens[i]
+        let run: uint = 1
+        while i + run < n && all_lens[i + run] == cur {
+            run += 1
+        }
+        if cur == 0 {
+            while run >= 11 {
+                let take = run > 138 ? 138 : run
+                out_syms.append(18)
+                out_extra.append((take - 11).to(u8))
+                run -= take
+            }
+            if run >= 3 {
+                out_syms.append(17)
+                out_extra.append((run - 3).to(u8))
+                run = 0
+            }
+            while run > 0 {
+                out_syms.append(0)
+                out_extra.append(0)
+                run -= 1
+            }
+        } else {
+            out_syms.append(cur)
+            out_extra.append(0)
+            run -= 1
+            while run >= 3 {
+                let take = run > 6 ? 6 : run
+                out_syms.append(16)
+                out_extra.append((take - 3).to(u8))
+                run -= take
+            }
+            while run > 0 {
+                out_syms.append(cur)
+                out_extra.append(0)
+                run -= 1
+            }
+        }
+        i += 1
+        while i < n && all_lens[i] == cur { i += 1 }
+    }
+}
+
+fn flush_huff_block(bw: BitWriter, tokens: Array[Token], raw: local &[u8], final: bool) {
+    let lit_freqs: [u32 x 286] = { 0... }
+    let dist_freqs: [u32 x 32] = { 0... }
+    lit_freqs[256] = 1 // EOB
+
+    each tokens as tok {
+        if tok.dist == 0 {
+            lit_freqs[tok.val.to(uint)] += 1
+        } else {
+            let lsym, _, _ = length_to_code(tok.val.to(uint))
+            let dsym, _, _ = dist_to_code(tok.dist.to(uint))
+            lit_freqs[lsym] += 1
+            dist_freqs[dsym] += 1
+        }
+    }
+
+    let lit_lens: [u8 x 286] = { 0... }
+    let dist_lens: [u8 x 32] = { 0... }
+    build_huff_lengths(lit_freqs, lit_lens, 15)
+    build_huff_lengths(dist_freqs, dist_lens, 15)
+
+    // Ensure at least 1 distance code entry in header
+    let hlit: uint = 286
+    while hlit > 257 && lit_lens[hlit - 1] == 0 { hlit -= 1 }
+    let hdist: uint = 32
+    while hdist > 1 && dist_lens[hdist - 1] == 0 { hdist -= 1 }
+
+    // RLE-encode combined lengths for dynamic header
+    let combined: [u8 x 318] = { 0... }
+    each 0 .. hlit as i { combined[i] = lit_lens[i] }
+    each 0 .. hdist as i { combined[hlit + i] = dist_lens[i] }
+
+    let rle_syms = Array[u8].new(hlit + hdist)
+    let rle_extra = Array[u8].new(hlit + hdist)
+    let combined_s: local &[u8] = combined
+    encode_rle_lengths(combined_s.view(0, hlit + hdist), rle_syms, rle_extra)
+
+    let cl_freqs: [u32 x 19] = { 0... }
+    each rle_syms as s { cl_freqs[s.to(uint)] += 1 }
+    let cl_lens: [u8 x 19] = { 0... }
+    build_huff_lengths(cl_freqs, cl_lens, 7)
+
+    let hclen: uint = 19
+    while hclen > 4 && cl_lens[cl_order(hclen - 1)] == 0 { hclen -= 1 }
+
+    // Estimate dynamic vs fixed vs stored bit costs
+    let dyn_bits: uint = 3 + 5 + 5 + 4 + hclen * 3
+    each 0 .. rle_syms.length as i {
+        let s = rle_syms[i].to(uint)
+        dyn_bits += cl_lens[s].to(uint)
+        if s == 16 : dyn_bits += 2
+        else if s == 17 : dyn_bits += 3
+        else if s == 18 : dyn_bits += 7
+    }
+    let fix_bits: uint = 3
+    each 0 .. 286 as sym {
+        let f = lit_freqs[sym].to(uint)
+        if f == 0 : continue
+        dyn_bits += f * lit_lens[sym].to(uint)
+        let flen: uint = sym < 144 ? 8 : (sym < 256 ? 9 : (sym < 280 ? 7 : 8))
+        fix_bits += f * flen
+        if sym >= 257 {
+            let eb = len_extra(sym - 257)
+            dyn_bits += f * eb
+            fix_bits += f * eb
+        }
+    }
+    each 0 .. 32 as sym {
+        let f = dist_freqs[sym].to(uint)
+        if f == 0 : continue
+        let eb = dist_extra(sym)
+        dyn_bits += f * (dist_lens[sym].to(uint) + eb)
+        fix_bits += f * (5 + eb)
+    }
+
+    let stored_bits: uint = raw.length <= 65535 ? (3 + 7 + 32 + raw.length * 8) : uint.$max
+
+    if stored_bits <= dyn_bits && stored_bits <= fix_bits {
+        write_stored_blocks(bw, raw, final)
+        return
+    }
+
+    let use_dynamic = dyn_bits < fix_bits
+    let lit_codes: [u16 x 288] = { 0... }
+    let dist_codes: [u16 x 32] = { 0... }
+    let use_lit_lens: [u8 x 288] = { 0... }
+    let use_dist_lens: [u8 x 32] = { 0... }
+
+    if use_dynamic {
+        bw.write_bits(final ? 1 : 0, 1)
+        bw.write_bits(2, 2)
+        bw.write_bits((hlit - 257).to(u32), 5)
+        bw.write_bits((hdist - 1).to(u32), 5)
+        bw.write_bits((hclen - 4).to(u32), 4)
+        each 0 .. hclen as i {
+            bw.write_bits(cl_lens[cl_order(i)].to(u32), 3)
+        }
+        let cl_codes: [u16 x 19] = { 0... }
+        build_huff_codes(cl_lens, cl_codes, 7)
+        each 0 .. rle_syms.length as i {
+            let s = rle_syms[i].to(uint)
+            bw.write_bits(cl_codes[s].to(u32), cl_lens[s].to(uint))
+            if s == 16 : bw.write_bits(rle_extra[i].to(u32), 2)
+            else if s == 17 : bw.write_bits(rle_extra[i].to(u32), 3)
+            else if s == 18 : bw.write_bits(rle_extra[i].to(u32), 7)
+        }
+        each 0 .. 286 as i { use_lit_lens[i] = lit_lens[i] }
+        each 0 .. 32 as i { use_dist_lens[i] = dist_lens[i] }
+        let u_ll: local &[u8] = use_lit_lens
+        let l_c: local mut &[u16] = lit_codes
+        build_huff_codes(u_ll.view(0, 286), l_c.view(0, 286), 15)
+        build_huff_codes(use_dist_lens, dist_codes, 15)
+    } else {
+        bw.write_bits(final ? 1 : 0, 1)
+        bw.write_bits(1, 2)
+        each 0 .. 144 as i { use_lit_lens[i] = 8 }
+        each 144 .. 112 as i { use_lit_lens[i] = 9 }
+        each 256 .. 24 as i { use_lit_lens[i] = 7 }
+        each 280 .. 8 as i { use_lit_lens[i] = 8 }
+        each 0 .. 32 as i { use_dist_lens[i] = 5 }
+        build_huff_codes(use_lit_lens, lit_codes, 15)
+        build_huff_codes(use_dist_lens, dist_codes, 15)
+    }
+
+    each tokens as tok {
+        if tok.dist == 0 {
+            let sym = tok.val.to(uint)
+            bw.write_bits(lit_codes[sym].to(u32), use_lit_lens[sym].to(uint))
+        } else {
+            let lsym, lextra, lbits = length_to_code(tok.val.to(uint))
+            bw.write_bits(lit_codes[lsym].to(u32), use_lit_lens[lsym].to(uint))
+            if lbits > 0 : bw.write_bits(lextra.to(u32), lbits)
+
+            let dsym, dextra, dbits = dist_to_code(tok.dist.to(uint))
+            bw.write_bits(dist_codes[dsym].to(u32), use_dist_lens[dsym].to(uint))
+            if dbits > 0 : bw.write_bits(dextra.to(u32), dbits)
+        }
+    }
+
+    // End of block (256)
+    bw.write_bits(lit_codes[256].to(u32), use_lit_lens[256].to(uint))
+}
+
+class D64EncWorkspace {
+    head: Array[i32] (.{})
+    prev: Array[i32] (.{})
+    tokens: Array[Token] (.{})
+
+    fn prepare() {
+        if this.head.length != D64_HASH_SIZE {
+            this.head.clear()
+            this.head.reserve(D64_HASH_SIZE)
+            each 0 .. D64_HASH_SIZE as _ { this.head.append(-1) }
+        } else {
+            each 0 .. D64_HASH_SIZE as i { this.head[i] = -1 }
+        }
+        if this.prev.length != D64_WINDOW_SIZE {
+            this.prev.clear()
+            this.prev.reserve(D64_WINDOW_SIZE)
+            each 0 .. D64_WINDOW_SIZE as _ { this.prev.append(-1) }
+        }
+        this.tokens.clear()
+    }
+}
+
+global thread_d64_enc: ?D64EncWorkspace (null)
+
+fn get_d64_enc_ws() D64EncWorkspace {
+    let ws = thread_d64_enc
+    if isset(ws) : return ws
+    let made = D64EncWorkspace {}
+    thread_d64_enc = made
+    return made
+}
+
+fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
+    let bw = BitWriter { out: out }
+    let lvl = level > 9 ? 9 : level
+
+    if lvl == 0 || data.length == 0 {
+        write_stored_blocks(bw, data, true)
+        bw.flush_byte()
+        return
+    }
+
+    let max_chain: uint = lvl <= 1 ? 4 : (lvl <= 3 ? 16 : (lvl <= 6 ? 64 : 256))
+    let ws = get_d64_enc_ws()
+    ws.prepare()
+    let head = ws.head
+    let prev = ws.prev
+    let tokens = ws.tokens
+    let block_start: uint = 0
+    let len = data.length
+    let pos: uint = 0
+
+    while pos < len {
+        let best_len: uint = 0
+        let best_dist: uint = 0
+
+        if pos + 3 <= len {
+            let h = d64_hash3(data, pos)
+            let cur = head[h]
+            prev[pos & D64_WINDOW_MASK] = cur
+            head[h] = pos.to(i32)
+
+            let chain = max_chain
+            let max_ml = len - pos
+            if max_ml > D64_MAX_MATCH : max_ml = D64_MAX_MATCH
+
+            while cur >= 0 && chain > 0 {
+                let cpos = cur.to(uint)
+                if pos <= cpos : break
+                let dist = pos - cpos
+                if dist > D64_WINDOW_SIZE : break
+
+                if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1] && data[cpos + 2] == data[pos + 2] {
+                    if best_len < 3 || data[cpos + best_len] == data[pos + best_len] {
+                        let mlen: uint = 3
+                        while mlen < max_ml && data[cpos + mlen] == data[pos + mlen] {
+                            mlen += 1
+                        }
+                        if mlen > best_len {
+                            best_len = mlen
+                            best_dist = dist
+                            if best_len >= 258 && lvl <= 6 : break
+                            if best_len == max_ml : break
+                        }
+                    }
+                }
+
+                let next = prev[cpos & D64_WINDOW_MASK]
+                if next >= cur : break
+                cur = next
+                chain -= 1
+            }
+        }
+
+        if best_len >= 3 {
+            tokens.append(Token { val: best_len.to(u32), dist: best_dist.to(u32) })
+            // Insert intermediate positions into hash chains (capped for long RLE matches)
+            let insert_limit = best_len > 64 ? 64 : best_len
+            let k: uint = 1
+            while k < insert_limit && pos + k + 3 <= len {
+                let p = pos + k
+                let h = d64_hash3(data, p)
+                prev[p & D64_WINDOW_MASK] = head[h]
+                head[h] = p.to(i32)
+                k += 1
+            }
+            pos += best_len
+        } else {
+            tokens.append(Token { val: data[pos].to(u32), dist: 0 })
+            pos += 1
+        }
+
+        if tokens.length >= D64_BLOCK_SYMBOLS {
+            let is_final = pos >= len
+            flush_huff_block(bw, tokens, data.view(block_start, pos - block_start), is_final)
+            tokens.clear()
+            block_start = pos
+        }
+    }
+
+    if tokens.length > 0 || block_start == 0 {
+        flush_huff_block(bw, tokens, data.view(block_start, len - block_start), true)
+    }
+
+    bw.flush_byte()
+}
+
+/// Compresses `data` into the raw Deflate64 (Enhanced Deflate / ZIP method 9) format.
+///
+/// `level` ranges from `0` (stored) to `9` (best compression; default `6`).
++ fn compress(data: local &[u8], level: uint (6)) String {
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_d64_buf(data, out, level)
+    return out.into_string()
+}
+
+/// Compresses `data` into raw Deflate64 written to `out` and returns the bytes written.
++ fn compress_into(data: local &[u8], out: io.Writer, level: uint (6)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_d64_buf(data, buf, level)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_d64_buf(data, tmp, level)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}

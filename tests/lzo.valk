@@ -1,0 +1,52 @@
+use compresso.lzo
+
+test "lzo: LZO1X round-trips across all match types and distances" {
+    // Craft payload with M2 (<2K), M3 (2K..16K), and M4 (16K..48K) matches
+    let far_chunk = make_pseudo_random(20000, 12345)
+    let far_payload = "MARKER_M4_DISTANCE_TEST_1234567890" + far_chunk + "MARKER_M4_DISTANCE_TEST_1234567890"
+
+    let inputs = Array[String]{
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "short 19 byte input",
+        make_rle('X', 10000),
+        make_text(300),
+        make_pseudo_random(8192),
+        far_payload
+    }
+
+    each inputs as src {
+        let comp = lzo.compress(src)
+        assert(comp.bytes <= lzo.max_compressed_size(src.bytes))
+        assert((lzo.decompress(comp) !!) == src)
+
+        let dbuf = ByteBuffer.new()
+        let dn = lzo.decompress_into(comp, dbuf) !!
+        assert(dn == src.bytes)
+        assert(dbuf.to_string() == src)
+
+        let dspace = ByteBuffer.new(src.bytes + 1)
+        dspace.resize(src.bytes + 1)
+        let n = lzo.decompress_in(comp, dspace.view(0, dspace.length)) !!
+        assert(n == src.bytes)
+        assert(dspace.range(0, n) == src)
+    }
+}
+
+test "lzo: error handling" {
+    let comp = lzo.compress(make_text(50))
+    let got_lim = false
+    lzo.decompress(comp, 16) ! {
+        if E == .too_large : got_lim = true
+    }
+    assert(got_lim)
+
+    let got_trunc = false
+    lzo.decompress(comp.view(0, 2)) ! {
+        if E == .truncated : got_trunc = true
+    }
+    assert(got_trunc)
+}
