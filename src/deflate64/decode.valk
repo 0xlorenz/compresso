@@ -1,6 +1,8 @@
 use valk.io
+use valk.mem
 
-// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) decoder.
+// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) decoder — 64-bit bit refill,
+// 10-bit packed Huffman lookup table, flat-slice writes, and 16-byte SIMD match copies.
 
 fn build_fixed_trees(lit_tree: HuffDecoder, dist_tree: HuffDecoder) !Error {
     let lit_lens: [u8 x 288] = { 0... }
@@ -21,7 +23,19 @@ local struct BitState {
     nbits: uint (0)
 }
 
-fn ensure_bits(bs: local mut &BitState, count: uint) !Error {
+fn ensure_bits(bs: local mut &BitState, count: uint) !Error $inline {
+    if $likely(bs.*.nbits >= count) : return
+    if $likely(bs.*.pos + 8 <= bs.*.data.length) {
+        let w = $bitcast[u32x2]($load[u8x8](bs.*.data, bs.*.pos))
+        let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
+        let bytes = (63 - bs.*.nbits) >> 3
+        let add_bits = bytes << 3
+        let vmask = (1.to(u64) << add_bits.to(u64)) - 1
+        bs.*.bits = bs.*.bits | ((v64 & vmask) << bs.*.nbits.to(u64))
+        bs.*.pos += bytes
+        bs.*.nbits += add_bits
+        if bs.*.nbits >= count : return
+    }
     while bs.*.nbits < count {
         if bs.*.pos >= bs.*.data.length : throw .truncated
         bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
@@ -30,7 +44,7 @@ fn ensure_bits(bs: local mut &BitState, count: uint) !Error {
     }
 }
 
-fn read_bits(bs: local mut &BitState, count: uint) uint !Error {
+fn read_bits(bs: local mut &BitState, count: uint) uint !Error $inline {
     if count == 0 : return 0
     ensure_bits(bs, count) !>
     let mask = (1.to(u64) << count.to(u64)) - 1
@@ -52,24 +66,42 @@ fn read_aligned_u16(bs: local mut &BitState) u16 !Error {
     return (lo | (hi << 8)).to(u16)
 }
 
-fn decode_symbol(bs: local mut &BitState, tree: HuffDecoder) uint !Error {
-    if tree.empty : throw .invalid_input
+fn decode_symbol(bs: local mut &BitState, tree: HuffDecoder) uint !Error $inline {
+    if $unlikely(tree.empty) : throw .invalid_input
 
-    while bs.*.nbits < D64_FAST_BITS && bs.*.pos < bs.*.data.length {
-        bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
-        bs.*.pos += 1
-        bs.*.nbits += 8
-    }
-    if bs.*.nbits >= D64_FAST_BITS {
-        let peek = (bs.*.bits & (D64_FAST_SIZE - 1).to(u64)).to(uint)
-        let flen = tree.fast_len[peek].to(uint)
-        if flen > 0 {
-            bs.*.bits = bs.*.bits >> flen.to(u64)
-            bs.*.nbits -= flen
-            return tree.fast_sym[peek].to(uint)
+    if $unlikely(bs.*.nbits < D64_FAST_BITS) {
+        if $likely(bs.*.pos + 8 <= bs.*.data.length) {
+            let w = $bitcast[u32x2]($load[u8x8](bs.*.data, bs.*.pos))
+            let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
+            let bytes = (63 - bs.*.nbits) >> 3
+            let add_bits = bytes << 3
+            let vmask = (1.to(u64) << add_bits.to(u64)) - 1
+            bs.*.bits = bs.*.bits | ((v64 & vmask) << bs.*.nbits.to(u64))
+            bs.*.pos += bytes
+            bs.*.nbits += add_bits
+        } else {
+            while bs.*.nbits < D64_FAST_BITS && bs.*.pos < bs.*.data.length {
+                bs.*.bits = bs.*.bits | (bs.*.data[bs.*.pos].to(u64) << bs.*.nbits.to(u64))
+                bs.*.pos += 1
+                bs.*.nbits += 8
+            }
         }
     }
 
+    if $likely(bs.*.nbits >= D64_FAST_BITS) {
+        let entry = tree.fast[(bs.*.bits & D64_FAST_MASK.to(u64)).to(uint)]
+        let flen = (entry & 0x0f).to(uint)
+        if $likely(flen > 0) {
+            bs.*.bits = bs.*.bits >> flen.to(u64)
+            bs.*.nbits -= flen
+            return (entry >> 4).to(uint)
+        }
+    }
+
+    return decode_symbol_slow(bs, tree) !>
+}
+
+fn decode_symbol_slow(bs: local mut &BitState, tree: HuffDecoder) uint !Error $noinline {
     let code: int = 0
     let first: int = 0
     let index: uint = 0
@@ -85,6 +117,55 @@ fn decode_symbol(bs: local mut &BitState, tree: HuffDecoder) uint !Error {
         first = (first + count) << 1
     }
     throw .invalid_input
+}
+
+fn d64_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, mlen: uint) $inline {
+    let mstart = op - dist
+    let dlen = dst.length
+    if $likely(dist >= 16) {
+        if $likely(mlen <= 16 && op + 16 <= dlen) {
+            $store(dst, op, $load[u8x16](dst, mstart))
+            return
+        }
+        if $likely(mlen <= 32 && op + 32 <= dlen) {
+            $store(dst, op, $load[u8x16](dst, mstart))
+            $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
+            return
+        }
+        if dist >= mlen {
+            mem.copy(dst.view(mstart, mlen), dst.view(op, mlen))
+            return
+        }
+        let k: uint = 0
+        while k + 16 <= mlen {
+            $store(dst, op + k, $load[u8x16](dst, mstart + k))
+            k += 16
+        }
+        while k < mlen {
+            dst[op + k] = dst[mstart + k]
+            k += 1
+        }
+        return
+    }
+    if $likely(dist >= 8) {
+        let k: uint = 0
+        while k + 8 <= mlen {
+            $store(dst, op + k, $load[u8x8](dst, mstart + k))
+            k += 8
+        }
+        while k < mlen {
+            dst[op + k] = dst[mstart + k]
+            k += 1
+        }
+        return
+    }
+    if dist == 1 {
+        mem.fill(dst.view(op, mlen), dst[mstart])
+        return
+    }
+    each 0 .. mlen as i {
+        dst[op + i] = dst[mstart + i]
+    }
 }
 
 fn read_dynamic_trees(bs: local mut &BitState, lit_tree: HuffDecoder, dist_tree: HuffDecoder) !Error {
@@ -148,72 +229,116 @@ fn read_dynamic_trees(bs: local mut &BitState, lit_tree: HuffDecoder, dist_tree:
 fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
     let bs = BitState { data: data }
     let out_start = out.length
+    let op = out_start
+    let init = data.length * 4 + 64
+    if init > limit : init = limit
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    if out.size < out_start + init : out.ensure_capacity(out_start + init)
+    out.resize(out.size)
+    let dst = out.view(0, out.length)
+
     let lit_tree = HuffDecoder {}
     let dist_tree = HuffDecoder {}
 
     while true {
-        let bfinal = read_bits(&bs, 1) !>
-        let btype = read_bits(&bs, 2) !>
+        let bfinal = read_bits(&bs, 1) ! { out.truncate(op); throw E }
+        let btype = read_bits(&bs, 2) ! { out.truncate(op); throw E }
 
         if btype == 0 {
-            // Stored block
             align_byte(&bs)
-            let blen = read_aligned_u16(&bs) !>
-            let nlen = read_aligned_u16(&bs) !>
-            if (blen ^ nlen) != 0xffff : throw .invalid_input
+            let blen = read_aligned_u16(&bs) ! { out.truncate(op); throw E }
+            let nlen = read_aligned_u16(&bs) ! { out.truncate(op); throw E }
+            if (blen ^ nlen) != 0xffff { out.truncate(op); throw .invalid_input }
             let count = blen.to(uint)
-            if count > limit - (out.length - out_start) : throw .too_large
-            each 0 .. count as _ {
-                let b = read_bits(&bs, 8) !>
-                out.write_byte(b.to(u8))
+            if count > limit - (op - out_start) { out.truncate(op); throw .too_large }
+            if op + count + 32 > dst.length {
+                let grown = dst.length * 2
+                if grown < op + count + 32 : grown = op + count + 32
+                out.resize(grown)
+                dst = out.view(0, out.length)
+            }
+            let rem = count
+            while rem > 0 && bs.nbits >= 8 {
+                let b = read_bits(&bs, 8) ! { out.truncate(op); throw E }
+                dst[op] = b.to(u8)
+                op += 1
+                rem -= 1
+            }
+            if rem > 0 {
+                if rem > data.length - bs.pos { out.truncate(op); throw .truncated }
+                mem.copy(data.view(bs.pos, rem), dst.view(op, rem))
+                bs.pos += rem
+                op += rem
             }
         } else if btype == 1 || btype == 2 {
             if btype == 1 {
-                build_fixed_trees(lit_tree, dist_tree) !>
+                build_fixed_trees(lit_tree, dist_tree) ! { out.truncate(op); throw E }
             } else {
-                read_dynamic_trees(&bs, lit_tree, dist_tree) !>
+                read_dynamic_trees(&bs, lit_tree, dist_tree) ! { out.truncate(op); throw E }
             }
 
             while true {
-                let sym = decode_symbol(&bs, lit_tree) !>
+                let sym = decode_symbol(&bs, lit_tree) ! { out.truncate(op); throw E }
                 if sym < 256 {
-                    if out.length - out_start >= limit : throw .too_large
-                    out.write_byte(sym.to(u8))
+                    if $unlikely(op - out_start >= limit) { out.truncate(op); throw .too_large }
+                    if $unlikely(op + 32 > dst.length) {
+                        out.resize(dst.length * 2 + 64)
+                        dst = out.view(0, out.length)
+                    }
+                    dst[op] = sym.to(u8)
+                    op += 1
                 } else if sym == 256 {
                     break
                 } else if sym <= 285 {
                     let lidx = sym - 257
                     let extra = len_extra(lidx)
-                    let mlen = len_base(lidx) + (extra > 0 ? (read_bits(&bs, extra) !>) : 0)
+                    let mlen = len_base(lidx) + (extra > 0 ? (read_bits(&bs, extra) ! { out.truncate(op); throw E }) : 0)
 
-                    let dsym = decode_symbol(&bs, dist_tree) !>
-                    if dsym >= 32 : throw .invalid_input
+                    let dsym = decode_symbol(&bs, dist_tree) ! { out.truncate(op); throw E }
+                    if $unlikely(dsym >= 32) { out.truncate(op); throw .invalid_input }
                     let dextra = dist_extra(dsym)
-                    let dist = dist_base(dsym) + (dextra > 0 ? (read_bits(&bs, dextra) !>) : 0)
+                    let dist = dist_base(dsym) + (dextra > 0 ? (read_bits(&bs, dextra) ! { out.truncate(op); throw E }) : 0)
 
-                    let written = out.length - out_start
-                    if dist == 0 || dist > written || dist > D64_WINDOW_SIZE : throw .invalid_input
-                    if mlen > limit - written : throw .too_large
+                    let written = op - out_start
+                    if $unlikely(dist == 0 || dist > written || dist > D64_WINDOW_SIZE) { out.truncate(op); throw .invalid_input }
+                    if $unlikely(mlen > limit - written) { out.truncate(op); throw .too_large }
 
-                    let mstart = out.length - dist
-                    if dist == 1 {
-                        out.fill(out.get(mstart), mlen)
-                    } else {
-                        out.ensure_capacity(out.length + mlen)
-                        each 0 .. mlen as i {
-                            out.write_byte(out.get(mstart + i))
-                        }
+                    if $unlikely(op + mlen + 32 > dst.length) {
+                        let need = op + mlen + 32
+                        let grown = dst.length * 2
+                        if grown < need : grown = need
+                        out.resize(grown)
+                        dst = out.view(0, out.length)
                     }
+
+                    d64_copy_match_fast(dst, op, dist, mlen)
+                    op += mlen
                 } else {
+                    out.truncate(op)
                     throw .invalid_input
                 }
             }
         } else {
+            out.truncate(op)
             throw .invalid_input
         }
 
         if bfinal != 0 : break
     }
+    out.truncate(op)
+}
+
+global thread_d64_dec_scratch: ?ByteBuffer (null)
+
+fn get_d64_dec_scratch(min_cap: uint) ByteBuffer {
+    let buf = thread_d64_dec_scratch
+    if isset(buf) {
+        if buf.size < min_cap : buf.ensure_capacity(min_cap)
+        return buf
+    }
+    let made = ByteBuffer.new(min_cap)
+    thread_d64_dec_scratch = made
+    return made
 }
 
 /// Decompresses a raw Deflate64 (Enhanced Deflate / ZIP method 9) stream.
@@ -221,12 +346,15 @@ fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
 /// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
     let limit = max_size == 0 ? uint.$max : max_size
-    let init = data.length * 3 + 64
+    let init = data.length * 4 + 64
     if max_size > 0 && init > max_size : init = max_size
     if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
-    let out = ByteBuffer.new(init)
-    decompress_d64_buf(data, out, limit) !>
-    return out.into_string()
+    let scratch = get_d64_dec_scratch(init)
+    scratch.clear()
+    decompress_d64_buf(data, scratch, limit) !>
+    let res = scratch.to_string()
+    scratch.clear()
+    return res
 }
 
 /// Decompresses a raw Deflate64 stream into `out` and returns the number of bytes written.
@@ -239,10 +367,13 @@ fn decompress_d64_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
             return buf.length - before
         }
         default => {
-            let tmp = ByteBuffer.new(data.length * 3 + 64)
-            decompress_d64_buf(data, tmp, limit) !>
-            io.write_all(out, tmp) !>
-            return tmp.length
+            let scratch = get_d64_dec_scratch(data.length * 4 + 64)
+            scratch.clear()
+            decompress_d64_buf(data, scratch, limit) !>
+            io.write_all(out, scratch) !>
+            let n = scratch.length
+            scratch.clear()
+            return n
         }
     }
 }

@@ -1,8 +1,8 @@
 use valk.sync
 
-// CRC-64 ECMA-182 (reflected polynomial 0xC96C5795D7870F42) used by the XZ container format.
+// Slicing-by-8 CRC-64 ECMA-182 (reflected polynomial 0xC96C5795D7870F42) used by XZ.
 
-@shared xz_crc64_table: [u64 x 256] (@undefined)
+@shared xz_crc64_tables: [[u64 x 256] x 8] (@undefined)
 shared xz_crc64_once: sync.Once (.{})
 
 fn xz_crc64_init() {
@@ -11,19 +11,45 @@ fn xz_crc64_init() {
         each 0 .. 8 as _ {
             c = (c & 1) != 0 ? ((c >> 1) ^ 0xC96C5795D7870F42.to(u64)) : (c >> 1)
         }
-        xz_crc64_table[i] = c
+        xz_crc64_tables[0][i] = c
+    }
+    each 0 .. 256 as i {
+        let c = xz_crc64_tables[0][i]
+        each 1 .. 7 as t {
+            c = xz_crc64_tables[0][(c & 0xff).to(uint)] ^ (c >> 8)
+            xz_crc64_tables[t][i] = c
+        }
     }
 }
 
-/// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams).
+/// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
 ///
 /// Pass the previous result as `crc` to compute a running checksum across chunks.
 + fn crc64(data: local &[u8], crc: u64 (0)) u64 {
     xz_crc64_once.call(fn() => xz_crc64_init())
     let c = crc ^ u64.$max
-    each 0 .. data.length as i {
+    let len = data.length
+    let i: uint = 0
+
+    while i + 8 <= len {
+        let w = $bitcast[u32x2]($load[u8x8](data, i))
+        let v = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
+        let x = c ^ v
+        c = xz_crc64_tables[7][(x & 0xff).to(uint)]
+            ^ xz_crc64_tables[6][((x >> 8) & 0xff).to(uint)]
+            ^ xz_crc64_tables[5][((x >> 16) & 0xff).to(uint)]
+            ^ xz_crc64_tables[4][((x >> 24) & 0xff).to(uint)]
+            ^ xz_crc64_tables[3][((x >> 32) & 0xff).to(uint)]
+            ^ xz_crc64_tables[2][((x >> 40) & 0xff).to(uint)]
+            ^ xz_crc64_tables[1][((x >> 48) & 0xff).to(uint)]
+            ^ xz_crc64_tables[0][(x >> 56).to(uint)]
+        i += 8
+    }
+
+    while i < len {
         let idx = ((c ^ data[i].to(u64)) & 0xff).to(uint)
-        c = xz_crc64_table[idx] ^ (c >> 8)
+        c = xz_crc64_tables[0][idx] ^ (c >> 8)
+        i += 1
     }
     return c ^ u64.$max
 }

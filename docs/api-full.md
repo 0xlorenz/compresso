@@ -604,6 +604,8 @@ Number of position bits, `0..4` (default `2`).
 ```js
 // Compresses `data` using LZO1X-1.
 + fn compress(data: local &[u8]) String
+// Compresses `data` using LZO1X-1 directly into `dst` with zero heap allocation, returning bytes written.
++ fn compress_in(data: local &[u8], dst: local mut &[u8]) uint !Error
 // Compresses `data` using LZO1X-1 into `out` and returns the number of compressed bytes written.
 + fn compress_into(data: local &[u8], out: Writer) uint !io:IoError
 // Decompresses an LZO1X stream.
@@ -619,6 +621,12 @@ Number of position bits, `0..4` (default `2`).
 ### compress
 
 Compresses `data` using LZO1X-1.
+
+### compress_in
+
+Compresses `data` using LZO1X-1 directly into `dst` with zero heap allocation, returning bytes written.
+
+Throws `.too_large` if `dst` is too small.
 
 ### compress_into
 
@@ -793,9 +801,11 @@ Bit-packing order (default `lsb` for GIF).
 + fn compress_framed(data: local &[u8]) String
 // Compresses `data` into the Snappy framing format written to `out` and returns bytes written.
 + fn compress_framed_into(data: local &[u8], out: Writer) uint !io:IoError
+// Compresses `data` into a raw Snappy block directly inside `dst` with zero heap allocation, returning the number of bytes written.
++ fn compress_in(data: local &[u8], dst: local mut &[u8]) uint !Error
 // Compresses `data` into the raw Snappy block format written to `out` and returns bytes written.
 + fn compress_into(data: local &[u8], out: Writer) uint !io:IoError
-// Computes the CRC-32C (Castagnoli) checksum of `data`.
+// Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
 + fn crc32c(data: local &[u8], crc: u32 (0)) u32
 // Decompresses a raw Snappy block.
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error
@@ -827,13 +837,20 @@ Compresses `data` into the Snappy framing format (`.sz`).
 
 Compresses `data` into the Snappy framing format written to `out` and returns bytes written.
 
+### compress_in
+
+Compresses `data` into a raw Snappy block directly inside `dst` with zero heap allocation,
+returning the number of bytes written.
+
+Throws `.too_large` if `dst` is too small.
+
 ### compress_into
 
 Compresses `data` into the raw Snappy block format written to `out` and returns bytes written.
 
 ### crc32c
 
-Computes the CRC-32C (Castagnoli) checksum of `data`.
+Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
 
 Pass the previous result as `crc` to compute a running checksum across chunks.
 
@@ -979,7 +996,7 @@ Integrity check type stored in an `.xz` stream.
 + fn compress(data: local &[u8], options: ?Options (null)) String !Error
 // Compresses `data` into the `.xz` format written to `out` and returns bytes written.
 + fn compress_into(data: local &[u8], out: Writer, options: ?Options (null)) uint !Error
-// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams).
+// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
 + fn crc64(data: local &[u8], crc: u64 (0)) u64
 // Decompresses an `.xz` stream (including concatenated streams, Delta/BCJ filters, and CRC32/CRC64/SHA-256 checks).
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error
@@ -997,7 +1014,7 @@ Compresses `data` into the `.xz` format written to `out` and returns bytes writt
 
 ### crc64
 
-Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams).
+Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
 
 Pass the previous result as `crc` to compute a running checksum across chunks.
 

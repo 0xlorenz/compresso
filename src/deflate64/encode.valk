@@ -12,24 +12,51 @@ class BitWriter {
     bits: u64 (0)
     nbits: uint (0)
 
-    fn write_bits(val: u32, count: uint) {
+    fn write_bits(val: u32, count: uint) $inline {
         if count == 0 : return
         this.bits = this.bits | (val.to(u64) << this.nbits.to(u64))
         this.nbits += count
+        if $unlikely(this.nbits >= 32) {
+            this.out.write_u32_le((this.bits & 0xffffffff).to(u32))
+            this.bits = this.bits >> 32
+            this.nbits -= 32
+        }
+    }
+
+    fn flush_byte() {
         while this.nbits >= 8 {
             this.out.write_byte((this.bits & 0xff).to(u8))
             this.bits = this.bits >> 8
             this.nbits -= 8
         }
-    }
-
-    fn flush_byte() {
         if this.nbits > 0 {
             this.out.write_byte((this.bits & 0xff).to(u8))
             this.bits = 0
             this.nbits = 0
         }
     }
+}
+
+fn d64_match_len(data: local &[u8], a: uint, b: uint, max_ml: uint) uint $inline {
+    let m: uint = 3
+    while m + 16 <= max_ml {
+        let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
+        if eq != 0xffff {
+            return m + (eq ^ 0xffff).trailing_zeros()
+        }
+        m += 16
+    }
+    while m + 8 <= max_ml {
+        let eq = $mask_bits($eq($load[u8x8](data, a + m), $load[u8x8](data, b + m)))
+        if eq != 0xff {
+            return m + (eq ^ 0xff).trailing_zeros()
+        }
+        m += 8
+    }
+    while m < max_ml && data[a + m] == data[b + m] {
+        m += 1
+    }
+    return m
 }
 
 fn d64_hash3(data: local &[u8], pos: uint) uint $inline {
@@ -330,7 +357,7 @@ fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
         return
     }
 
-    let max_chain: uint = lvl <= 1 ? 4 : (lvl <= 3 ? 16 : (lvl <= 6 ? 64 : 256))
+    let max_chain: uint = lvl <= 1 ? 4 : (lvl <= 3 ? 10 : (lvl <= 6 ? 24 : 128))
     let ws = get_d64_enc_ws()
     ws.prepare()
     let head = ws.head
@@ -362,14 +389,11 @@ fn compress_d64_buf(data: local &[u8], out: ByteBuffer, level: uint) {
 
                 if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1] && data[cpos + 2] == data[pos + 2] {
                     if best_len < 3 || data[cpos + best_len] == data[pos + best_len] {
-                        let mlen: uint = 3
-                        while mlen < max_ml && data[cpos + mlen] == data[pos + mlen] {
-                            mlen += 1
-                        }
+                        let mlen = d64_match_len(data, cpos, pos, max_ml)
                         if mlen > best_len {
                             best_len = mlen
                             best_dist = dist
-                            if best_len >= 258 && lvl <= 6 : break
+                            if best_len >= 128 && lvl <= 6 : break
                             if best_len == max_ml : break
                         }
                     }

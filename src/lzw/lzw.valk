@@ -67,35 +67,46 @@ class BitWriter {
     bits: u64 (0)
     nbits: u32 (0)
 
-    fn write_code(code: u32, width: u32) {
+    fn write_code(code: u32, width: u32) $inline {
         if this.order == Order.lsb {
             this.bits = this.bits | (code.to(u64) << this.nbits.to(u64))
             this.nbits += width
-            while this.nbits >= 8 {
-                this.out.write_byte((this.bits & 0xff).to(u8))
-                this.bits = this.bits >> 8
-                this.nbits -= 8
+            if $unlikely(this.nbits >= 32) {
+                this.out.write_u32_le((this.bits & 0xffffffff).to(u32))
+                this.bits = this.bits >> 32
+                this.nbits -= 32
             }
         } else {
             this.bits = (this.bits << width.to(u64)) | code.to(u64)
             this.nbits += width
-            while this.nbits >= 8 {
-                this.nbits -= 8
-                this.out.write_byte(((this.bits >> this.nbits.to(u64)) & 0xff).to(u8))
+            if $unlikely(this.nbits >= 32) {
+                this.nbits -= 32
+                this.out.write_u32_be(((this.bits >> this.nbits.to(u64)) & 0xffffffff).to(u32))
             }
         }
     }
 
     fn flush() {
-        if this.nbits > 0 {
-            if this.order == Order.lsb {
+        if this.order == Order.lsb {
+            while this.nbits >= 8 {
                 this.out.write_byte((this.bits & 0xff).to(u8))
-            } else {
+                this.bits = this.bits >> 8
+                this.nbits -= 8
+            }
+            if this.nbits > 0 {
+                this.out.write_byte((this.bits & 0xff).to(u8))
+            }
+        } else {
+            while this.nbits >= 8 {
+                this.nbits -= 8
+                this.out.write_byte(((this.bits >> this.nbits.to(u64)) & 0xff).to(u8))
+            }
+            if this.nbits > 0 {
                 this.out.write_byte(((this.bits << (8 - this.nbits).to(u64)) & 0xff).to(u8))
             }
-            this.bits = 0
-            this.nbits = 0
         }
+        this.bits = 0
+        this.nbits = 0
     }
 }
 
@@ -220,18 +231,42 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
     let prev_code: u32 = LZW_EMPTY.to(u32)
     let first_char: u8 = 0
     let out_start = out.length
+    let op = out_start
+    let init = data.length * 3 + 64
+    if init > limit : init = limit
+    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    if out.size < out_start + init : out.ensure_capacity(out_start + init)
+    out.resize(out.size)
+    let dst = out.view(0, out.length)
+    let dlen = data.length
 
     while true {
-        while nbits < width {
-            if pos >= data.length : throw .truncated
-            let b = data[pos].to(u64)
-            pos += 1
-            if is_lsb {
-                bits = bits | (b << nbits.to(u64))
+        if $unlikely(nbits < width) {
+            if is_lsb && pos + 8 <= dlen {
+                let w = $bitcast[u32x2]($load[u8x8](data, pos))
+                let v64 = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
+                let bytes = (63 - nbits.to(uint)) >> 3
+                let add_bits = bytes << 3
+                let vmask = (1.to(u64) << add_bits.to(u64)) - 1
+                bits = bits | ((v64 & vmask) << nbits.to(u64))
+                pos += bytes
+                nbits += add_bits.to(u32)
             } else {
-                bits = (bits << 8) | b
+                while nbits <= 56 && pos < dlen {
+                    let b = data[pos].to(u64)
+                    pos += 1
+                    if is_lsb {
+                        bits = bits | (b << nbits.to(u64))
+                    } else {
+                        bits = (bits << 8) | b
+                    }
+                    nbits += 8
+                }
             }
-            nbits += 8
+            if $unlikely(nbits < width) {
+                out.truncate(op)
+                throw .truncated
+            }
         }
 
         let mask: u64 = (1.to(u64) << width.to(u64)) - 1
@@ -245,22 +280,28 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
             code = ((bits >> nbits.to(u64)) & mask).to(u32)
         }
 
-        if code == clear_code {
+        if $unlikely(code == clear_code) {
             width = lit_width + 1
             next_code = first_code
             prev_code = LZW_EMPTY.to(u32)
             continue
         }
 
-        if code == eoi_code {
+        if $unlikely(code == eoi_code) {
+            out.truncate(op)
             return
         }
 
-        if prev_code == LZW_EMPTY.to(u32) {
-            if code >= clear_code : throw .invalid_input
-            if out.length - out_start >= limit : throw .too_large
+        if $unlikely(prev_code == LZW_EMPTY.to(u32)) {
+            if code >= clear_code { out.truncate(op); throw .invalid_input }
+            if op - out_start >= limit { out.truncate(op); throw .too_large }
+            if op >= dst.length {
+                out.resize(dst.length * 2 + 64)
+                dst = out.view(0, out.length)
+            }
             first_char = code.to(u8)
-            out.write_byte(first_char)
+            dst[op] = first_char
+            op += 1
             prev_code = code
             continue
         }
@@ -268,17 +309,17 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
         let sp: uint = 0
         let cur = code
 
-        if cur == next_code {
-            // KwKwK special case
+        if $unlikely(cur == next_code) {
             stack[sp] = first_char
             sp += 1
             cur = prev_code
-        } else if cur > next_code {
+        } else if $unlikely(cur > next_code) {
+            out.truncate(op)
             throw .invalid_input
         }
 
         while cur >= clear_code {
-            if cur < first_code || sp >= 4096 : throw .invalid_input
+            if $unlikely(cur < first_code || sp >= 4096) { out.truncate(op); throw .invalid_input }
             stack[sp] = suffixes[cur.to(uint)]
             sp += 1
             cur = prefixes[cur.to(uint)].to(u32)
@@ -288,16 +329,22 @@ fn decompress_lzw_buf(data: local &[u8], out: ByteBuffer, opts: Options, limit: 
         stack[sp] = first_char
         sp += 1
 
-        if sp > limit - (out.length - out_start) : throw .too_large
+        if $unlikely(sp > limit - (op - out_start)) { out.truncate(op); throw .too_large }
+        if $unlikely(op + sp > dst.length) {
+            let need = op + sp
+            let grown = dst.length * 2
+            if grown < need : grown = need
+            out.resize(grown)
+            dst = out.view(0, out.length)
+        }
 
-        // Emit stack in reverse
         let k = sp
         while k > 0 {
             k -= 1
-            out.write_byte(stack[k])
+            dst[op] = stack[k]
+            op += 1
         }
 
-        // Insert new entry into dictionary
         if next_code < max_table {
             prefixes[next_code.to(uint)] = prev_code.to(u16)
             suffixes[next_code.to(uint)] = first_char

@@ -1,8 +1,8 @@
 use valk.sync
 
-// CRC-32C (Castagnoli) and Snappy masked checksum used by the Snappy framing format.
+// Slicing-by-8 CRC-32C (Castagnoli, poly 0x82F63B78) and Snappy masked checksum.
 
-@shared crc32c_table: [u32 x 256] (@undefined)
+@shared crc32c_tables: [[u32 x 256] x 8] (@undefined)
 shared crc32c_once: sync.Once (.{})
 
 fn crc32c_init() {
@@ -11,19 +11,45 @@ fn crc32c_init() {
         each 0 .. 8 as _ {
             c = (c & 1) != 0 ? (0x82F63B78 ^ (c >> 1)) : (c >> 1)
         }
-        crc32c_table[i] = c
+        crc32c_tables[0][i] = c
+    }
+    each 0 .. 256 as i {
+        let c = crc32c_tables[0][i]
+        each 1 .. 7 as t {
+            c = crc32c_tables[0][(c & 0xff).to(uint)] ^ (c >> 8)
+            crc32c_tables[t][i] = c
+        }
     }
 }
 
-/// Computes the CRC-32C (Castagnoli) checksum of `data`.
+/// Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
 ///
 /// Pass the previous result as `crc` to compute a running checksum across chunks.
 + fn crc32c(data: local &[u8], crc: u32 (0)) u32 {
     crc32c_once.call(fn() => crc32c_init())
     let c = crc ^ 0xffffffff
-    each 0 .. data.length as i {
+    let len = data.length
+    let i: uint = 0
+
+    while i + 8 <= len {
+        let w = $bitcast[u32x2]($load[u8x8](data, i))
+        let lo = $extract(w, 0) ^ c
+        let hi = $extract(w, 1)
+        c = crc32c_tables[7][(lo & 0xff).to(uint)]
+            ^ crc32c_tables[6][((lo >> 8) & 0xff).to(uint)]
+            ^ crc32c_tables[5][((lo >> 16) & 0xff).to(uint)]
+            ^ crc32c_tables[4][(lo >> 24).to(uint)]
+            ^ crc32c_tables[3][(hi & 0xff).to(uint)]
+            ^ crc32c_tables[2][((hi >> 8) & 0xff).to(uint)]
+            ^ crc32c_tables[1][((hi >> 16) & 0xff).to(uint)]
+            ^ crc32c_tables[0][(hi >> 24).to(uint)]
+        i += 8
+    }
+
+    while i < len {
         let idx = ((c ^ data[i].to(u32)) & 0xff).to(uint)
-        c = crc32c_table[idx] ^ (c >> 8)
+        c = crc32c_tables[0][idx] ^ (c >> 8)
+        i += 1
     }
     return c ^ 0xffffffff
 }

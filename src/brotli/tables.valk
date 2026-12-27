@@ -1,10 +1,10 @@
-// RFC 7932 Brotli static tables, context LUTs, and fast canonical Huffman trees.
+// RFC 7932 Brotli static tables, context LUTs, and 10-bit fast canonical Huffman trees.
 
 value BR_MAX_HUFF_BITS (15)
-value BR_FAST_BITS (8)
-value BR_FAST_SIZE (256)
+value BR_FAST_BITS (10)
+value BR_FAST_SIZE (1024)
+value BR_FAST_MASK (1023)
 
-// RFC 7932 Section 5: Insert length bases and extra bits (24 entries).
 @shared br_ins_base: [u32 x 24] ({
     0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26,
     34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594
@@ -14,7 +14,6 @@ value BR_FAST_SIZE (256)
     4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24
 })
 
-// RFC 7932 Section 5: Copy length bases and extra bits (24 entries).
 @shared br_copy_base: [u32 x 24] ({
     2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18,
     22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118
@@ -24,11 +23,9 @@ value BR_FAST_SIZE (256)
     3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24
 })
 
-// RFC 7932 Section 5: 11 insert-and-copy code range offsets (insert_off, copy_off, dist_is_zero).
 @shared br_cmd_ins_off: [u8 x 11] ({ 0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16 })
 @shared br_cmd_copy_off: [u8 x 11] ({ 0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16 })
 
-// RFC 7932 Section 6: Block length bases and extra bits (26 entries).
 @shared br_blen_base: [u32 x 26] ({
     1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113,
     145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625
@@ -38,16 +35,13 @@ value BR_FAST_SIZE (256)
     5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24
 })
 
-// RFC 7932 Section 3.5: Code-length symbol order (18 entries).
 @shared br_cl_order: [u8 x 18] ({
     1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15
 })
 
-// RFC 7932 Section 4: Short distance code index & signed offset for codes 0..15.
 @shared br_dist_short_idx: [u8 x 16] ({ 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 })
 @shared br_dist_short_off: [i8 x 16] ({ 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 })
 
-// RFC 7932 Section 7.1: Context lookup tables for UTF8 (lut0, lut1) and Signed (lut2).
 @shared br_lut0: [u8 x 256] ({
     0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -133,13 +127,13 @@ fn alphabet_bits(alphabet_size: uint) uint {
     return b
 }
 
-// LSB-first canonical Huffman decoder with 8-bit O(1) fast table + canonical slow path (up to 15 bits).
+// LSB-first canonical Huffman decoder with packed 10-bit O(1) fast table (len in low 4 bits, sym in upper 12 bits)
+// + canonical slow path for lengths 11..15.
 class BrHuffTree {
     single: bool (false)
     single_sym: u16 (0)
     max_len: uint (0)
-    fast_sym: [u16 x 256] ({ 0... })
-    fast_len: [u8 x 256] ({ 0... })
+    fast: [u16 x 1024] ({ 0... })
     counts: [u16 x 16] ({ 0... })
     symbols: Array[u16] (.{})
 
@@ -176,7 +170,6 @@ class BrHuffTree {
         this.single = false
         this.max_len = max_l
 
-        // Validate complete Kraft sum (Brotli requires exact Kraft sum = 1 for >= 2 symbols)
         let left: int = 1
         each 1 .. BR_MAX_HUFF_BITS as bits {
             left = left << 1
@@ -205,8 +198,8 @@ class BrHuffTree {
             }
         }
 
-        // Populate 8-bit LSB-first lookup table
-        each 0 .. BR_FAST_SIZE as i { this.fast_len[i] = 0 }
+        // Populate packed 10-bit LSB-first fast table: (sym << 4) | len
+        each 0 .. BR_FAST_SIZE as i { this.fast[i] = 0 }
         let code: u32 = 0
         let sym_idx: uint = 0
         each 1 .. max_l as len {
@@ -214,12 +207,11 @@ class BrHuffTree {
             if len <= BR_FAST_BITS {
                 let step: uint = 1.to(uint) << len
                 each 0 .. cnt as _ {
-                    let sym = this.symbols[sym_idx]
+                    let entry = (this.symbols[sym_idx] << 4) | len.to(u16)
                     let rev = br_reverse_bits(code, len).to(uint)
                     let idx = rev
                     while idx < BR_FAST_SIZE {
-                        this.fast_sym[idx] = sym
-                        this.fast_len[idx] = len.to(u8)
+                        this.fast[idx] = entry
                         idx += step
                     }
                     code += 1
@@ -234,67 +226,101 @@ class BrHuffTree {
     }
 }
 
-// Builds length-limited canonical Huffman code lengths (<= max_bits) from symbol frequencies.
+// Allocation-free stack-backed length-limited canonical Huffman builder (alphabet up to 704).
 fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bits: uint) {
     let n = freqs.length
     each 0 .. n as i { out_lens[i] = 0 }
 
-    let active = Array[uint].new(64)
+    let active: [u16 x 704] = { 0... }
+    let k: uint = 0
     each 0 .. n as i {
-        if freqs[i] > 0 : active.append(i)
+        if freqs[i] > 0 {
+            active[k] = i.to(u16)
+            k += 1
+        }
     }
 
-    if active.length == 0 : return
-    if active.length == 1 {
-        out_lens[active[0]] = 1
+    if k == 0 : return
+    if k == 1 {
+        out_lens[active[0].to(uint)] = 1
         return
     }
 
-    let k = active.length
+    // Min-heap Huffman tree in O(k log k) on stack (k <= 704 -> max 1408 nodes)
     let total_nodes = k * 2 - 1
-    let weight = Array[u64].new(total_nodes)
-    let parent = Array[i32].new(total_nodes)
-    let alive = Array[bool].new(total_nodes)
-    each 0 .. total_nodes as _ {
-        weight.append(0)
-        parent.append(-1)
-        alive.append(false)
-    }
+    let weight: [u64 x 1408] = { 0... }
+    let parent: [i16 x 1408] = { -1... }
+    let heap: [u16 x 704] = { 0... }
+    let heap_len: uint = k
 
     each 0 .. k as i {
-        weight[i] = freqs[active[i]].to(u64)
-        alive[i] = true
+        weight[i] = freqs[active[i].to(uint)].to(u64)
+        heap[i] = i.to(u16)
+    }
+
+    // Heapify bottom-up
+    let hi = heap_len >> 1
+    while hi > 0 {
+        hi -= 1
+        let cur = hi
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
+            }
+        }
     }
 
     let next_node = k
     while next_node < total_nodes {
-        let min1: uint = 0
-        let min2: uint = 0
-        let w1: u64 = u64.$max
-        let w2: u64 = u64.$max
-        each 0 .. next_node as j {
-            if !alive[j] : continue
-            let w = weight[j]
-            if w < w1 {
-                w2 = w1
-                min2 = min1
-                w1 = w
-                min1 = j
-            } else if w < w2 {
-                w2 = w
-                min2 = j
+        // Pop min1
+        let min1 = heap[0].to(uint)
+        heap_len -= 1
+        heap[0] = heap[heap_len]
+        let cur: uint = 0
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
             }
         }
-        alive[min1] = false
-        alive[min2] = false
-        parent[min1] = next_node.to(i32)
-        parent[min2] = next_node.to(i32)
-        weight[next_node] = w1 + w2
-        alive[next_node] = true
+
+        // Replace root (min2) with merged node and sift down
+        let min2 = heap[0].to(uint)
+        parent[min1] = next_node.to(i16)
+        parent[min2] = next_node.to(i16)
+        weight[next_node] = weight[min1] + weight[min2]
+        heap[0] = next_node.to(u16)
         next_node += 1
+
+        cur = 0
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
+            }
+        }
     }
 
-    let depths = Array[u8].new(k)
+    let depths: [u8 x 704] = { 0... }
     let overflow = false
     each 0 .. k as i {
         let d: uint = 0
@@ -307,7 +333,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
             d = max_bits
             overflow = true
         }
-        depths.append(d.to(u8))
+        depths[i] = d.to(u8)
     }
 
     if overflow {
@@ -352,7 +378,7 @@ fn build_br_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bit
     }
 
     each 0 .. k as i {
-        out_lens[active[i]] = depths[i]
+        out_lens[active[i].to(uint)] = depths[i]
     }
 }
 

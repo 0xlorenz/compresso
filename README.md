@@ -56,18 +56,43 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 ## Design & Performance
 
 - **100% safe Valk** — Zero `@unsafe` blocks and zero C bindings; safe bounds checking and `max_size` decompression-bomb guards on every decoder.
-- **Low-allocation APIs** — Every algorithm accepts `local &[u8]` directly (zero-copy for `String`, `ByteBuffer`, slices, and stack arrays), provides `_into(data, io.Writer)` fast-pathing `ByteBuffer`, reuses per-thread encoder/decoder workspaces, and offers stack-only zero-allocation `_in` variants for block codecs (`lz4.compress_block_in`, `lz4.decompress_block_in`, `snappy.decompress_in`, `lzo.decompress_in`).
+- **Low-allocation APIs** — Every algorithm accepts `local &[u8]` directly (zero-copy for `String`, `ByteBuffer`, slices, and stack arrays), provides `_into(data, io.Writer)` fast-pathing `ByteBuffer`, reuses per-thread workspaces, and offers stack-only zero-allocation `_in` variants for block codecs (`lz4.compress_block_in`, `lz4.decompress_block_in`, `snappy.compress_in`, `snappy.decompress_in`, `lzo.compress_in`, `lzo.decompress_in`).
+- **SIMD & fast tables** — Uses safe Valk SIMD (`$load[u8x16]`/`$store`/`$mask_bits`) for 16-byte match extension and wildcard copies, slicing-by-8 CRC-32C/CRC-64, 10-bit packed Huffman lookup tables, and linear-time O(n) cyclic SA-IS for bzip2 BWT.
 - **Streaming & reusable handles** — `lz4.Compressor` / `lz4.Decompressor` and `snappy.Compressor` / `snappy.Decompressor` implement `io.Writer` / `io.Reader` with `reset()` for buffer reuse.
 - **Typed errors** — Every namespace exposes `Error` (`invalid_input`, `checksum`, `truncated`, `too_large`, `unsupported`, `io(io.IoError)`).
-- **Interoperability verified** — Tested bidirectionally against standard `lz4`, `bzip2`, `xz`, `lzma`, and `brotli` reference implementations.
+- **Interoperability verified** — Tested bidirectionally against `liblz4`, `libsnappy`, `liblzo2`, `bzip2`, `xz`, `lzma`, and `brotli`.
+
+<details>
+<summary><strong>Benchmarks</strong></summary>
+
+In-memory round-trip on 2.0 MiB of Valk source + docs (`valk build --release`, 100% safe Valk with 0 `@unsafe` blocks) vs. native C/C++ shared libraries and Go stdlib. Reproduce with `python3 bench/bench.py`.
+
+| Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
+| `lz4_block` | 32.5% | 778 MB/s | 2,167 MB/s | `liblz4` (C) | 29.5% | 936 MB/s | 5,608 MB/s |
+| `lz4_block_in` (0-alloc) | 32.5% | 838 MB/s | 3,331 MB/s | `liblz4` (C) | 29.5% | 936 MB/s | 5,608 MB/s |
+| `lz4_frame` | 32.5% | 677 MB/s | 2,042 MB/s | — | — | — | — |
+| `snappy_block` | 31.8% | 774 MB/s | 1,504 MB/s | `libsnappy` (C++) | 31.6% | 853 MB/s | 1,903 MB/s |
+| `snappy_framed` | 31.8% | 591 MB/s | 913 MB/s | — | — | — | — |
+| `lzo1x` | 29.2% | 686 MB/s | **1,697 MB/s** | `liblzo2` (C) | 33.1% | 818 MB/s | 906 MB/s |
+| `lzw_tiff` | 40.2% | **162 MB/s** | **261 MB/s** | Go `compress/lzw` | 40.2% | 132 MB/s | 204 MB/s |
+| `deflate64_6` | 17.9% | 101 MB/s | 1,117 MB/s | — | — | — | — |
+| `brotli_4` | 4.0% | **1,722 MB/s** | 3,525 MB/s | `libbrotli` (C, q=4) | 3.0% | 711 MB/s | 3,677 MB/s |
+| `bzip2_9` | 7.2% | **28.3 MB/s** | **107.9 MB/s** | `libbz2` (C, -9) | 7.2% | 22.0 MB/s | 84.8 MB/s |
+| `bzip2_9` (Go ref) | — | — | — | Go `compress/bzip2` | 7.2% | n/a | 78.2 MB/s |
+| `lzma_3` | 3.1% | **399 MB/s** | 748 MB/s | `liblzma` (C, -3) | 2.7% | 102 MB/s | 1,329 MB/s |
+| `xz_3` | 3.3% | **345 MB/s** | 558 MB/s | `liblzma/xz` (C, -3) | 2.7% | 103 MB/s | 1,402 MB/s |
+
+</details>
 
 ## Development
 
 ```sh
-make lint      # Lint with --deny-warnings
-make test      # Run unit and CLI interoperability tests
-make example   # Run the example across all 9 namespaces
-make docs      # Regenerate docs/api.md and docs/api-full.md
+make lint                 # Lint with --deny-warnings
+make test                 # Run unit and CLI interoperability tests
+make example              # Run the example across all 9 namespaces
+make docs                 # Regenerate docs/api.md and docs/api-full.md
+python3 bench/bench.py    # Run release benchmarks vs. C/C++/Go
 ```
 
 ## License

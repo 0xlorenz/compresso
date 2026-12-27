@@ -5,6 +5,8 @@ test "bzip2: round-trips across levels, RLE1 runs, multi-block, and concatenatio
         "",
         "a",
         "banana",
+        "abababababab",  // purely periodic string (cyclic SA-IS edge case)
+        "abcabcabcabc",
         "aaaa",          // exact RLE1 threshold (4 bytes -> run 0)
         "aaaaa",         // 5 bytes -> run 1
         make_rle('B', 255),

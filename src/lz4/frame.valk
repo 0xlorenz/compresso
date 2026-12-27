@@ -145,22 +145,9 @@ fn decode_block_max_size(bd: u8) uint !Error {
     throw .invalid_input
 }
 
-// Hashes `out[start .. start + len]` without calling `out.view(...)` so `out.into_string()` stays zero-copy.
-fn xxh32_bytebuffer(out: ByteBuffer, start: uint, len: uint) u32 {
-    let h = XxHash32.new(0)
-    let chunk: [u8 x 4096] = { 0... }
-    let chunk_s: local &[u8] = chunk
-    let off: uint = 0
-    while off < len {
-        let take = len - off
-        if take > 4096 : take = 4096
-        each 0 .. take as i {
-            chunk[i] = out.get(start + off + i)
-        }
-        h.update(chunk_s.view(0, take))
-        off += take
-    }
-    return h.digest()
+// Hashes `out[start .. start + len]` directly via slice view (used with thread-local scratch / ByteBuffer).
+fn xxh32_bytebuffer(out: ByteBuffer, start: uint, len: uint) u32 $inline {
+    return xxh32(out.view(start, len), 0)
 }
 
 fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
@@ -222,6 +209,12 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         if hc != expected_hc : throw .checksum
 
         let frame_out_start = out.length
+        if isset(expected_size) {
+            let esz = expected_size
+            if esz > (limit - frame_out_start).to(u64) : throw .too_large
+            let need = frame_out_start + esz.to(uint)
+            if out.size < need : out.ensure_capacity(need)
+        }
 
         while true {
             if len - ip < 4 : throw .truncated
@@ -306,9 +299,12 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
     let init = data.length * 3 + 64
     if max_size > 0 && init > max_size : init = max_size
     if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
-    let out = ByteBuffer.new(init)
-    decompress_frames_buf(data, out, limit) !>
-    return out.into_string()
+    let scratch = get_lz4_scratch(init)
+    scratch.clear()
+    decompress_frames_buf(data, scratch, limit) !>
+    let res = scratch.to_string()
+    scratch.clear()
+    return res
 }
 
 /// Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.

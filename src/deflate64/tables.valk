@@ -1,10 +1,11 @@
-// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) tables and fast Huffman utilities.
+// Deflate64 (Enhanced Deflate / PKWARE ZIP method 9) tables and 10-bit fast Huffman utilities.
 
 value D64_WINDOW_SIZE (65536)
 value D64_MAX_MATCH (65538)
 value D64_MAX_BITS (15)
-value D64_FAST_BITS (8)
-value D64_FAST_SIZE (256)
+value D64_FAST_BITS (10)
+value D64_FAST_SIZE (1024)
+value D64_FAST_MASK (1023)
 
 @shared d64_len_base: [u16 x 29] ({
     3, 4, 5, 6, 7, 8, 9, 10,
@@ -68,11 +69,9 @@ fn reverse_bits(code: u32, nbits: uint) u32 $inline {
     return r
 }
 
-// Canonical Huffman decoder supporting up to 288 symbols and 15-bit codes,
-// with an 8-bit O(1) fast lookup table for common short symbols.
+// Canonical Huffman decoder with packed 10-bit O(1) lookup table: (sym << 4) | len.
 class HuffDecoder {
-    fast_sym: [u16 x 256] ({ 0... })
-    fast_len: [u8 x 256] ({ 0... })
+    fast: [u16 x 1024] ({ 0... })
     counts: [u16 x 16] ({ 0... })
     symbols: [u16 x 288] ({ 0... })
     max_len: uint (0)
@@ -127,8 +126,7 @@ class HuffDecoder {
             }
         }
 
-        // Populate 8-bit LSB-first fast table
-        each 0 .. D64_FAST_SIZE as i { this.fast_len[i] = 0 }
+        each 0 .. D64_FAST_SIZE as i { this.fast[i] = 0 }
         let code: u32 = 0
         let sym_idx: uint = 0
         each 1 .. max_l as len {
@@ -136,12 +134,11 @@ class HuffDecoder {
             if len <= D64_FAST_BITS {
                 let step: uint = 1.to(uint) << len
                 each 0 .. cnt as _ {
-                    let sym = this.symbols[sym_idx]
+                    let entry = (this.symbols[sym_idx] << 4) | len.to(u16)
                     let rev = reverse_bits(code, len).to(uint)
                     let idx = rev
                     while idx < D64_FAST_SIZE {
-                        this.fast_sym[idx] = sym
-                        this.fast_len[idx] = len.to(u8)
+                        this.fast[idx] = entry
                         idx += step
                     }
                     code += 1
@@ -178,39 +175,70 @@ fn build_huff_lengths(freqs: local &[u32], out_lens: local mut &[u8], max_bits: 
     let total_nodes = k * 2 - 1
     let weight: [u64 x 576] = { 0... }
     let parent: [i16 x 576] = { -1... }
-    let alive: [bool x 576] = { false... }
+    let heap: [u16 x 288] = { 0... }
+    let heap_len: uint = k
 
     each 0 .. k as i {
         weight[i] = freqs[active[i].to(uint)].to(u64)
-        alive[i] = true
+        heap[i] = i.to(u16)
+    }
+
+    let hi = heap_len >> 1
+    while hi > 0 {
+        hi -= 1
+        let cur = hi
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
+            }
+        }
     }
 
     let next_node = k
     while next_node < total_nodes {
-        let min1: uint = 0
-        let min2: uint = 0
-        let w1: u64 = u64.$max
-        let w2: u64 = u64.$max
-        each 0 .. next_node as j {
-            if !alive[j] : continue
-            let w = weight[j]
-            if w < w1 {
-                w2 = w1
-                min2 = min1
-                w1 = w
-                min1 = j
-            } else if w < w2 {
-                w2 = w
-                min2 = j
+        let min1 = heap[0].to(uint)
+        heap_len -= 1
+        heap[0] = heap[heap_len]
+        let cur: uint = 0
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
             }
         }
-        alive[min1] = false
-        alive[min2] = false
+        let min2 = heap[0].to(uint)
         parent[min1] = next_node.to(i16)
         parent[min2] = next_node.to(i16)
-        weight[next_node] = w1 + w2
-        alive[next_node] = true
+        weight[next_node] = weight[min1] + weight[min2]
+        heap[0] = next_node.to(u16)
         next_node += 1
+
+        cur = 0
+        while true {
+            let l = (cur << 1) + 1
+            if l >= heap_len : break
+            let r = l + 1
+            let sm = (r < heap_len && weight[heap[r].to(uint)] < weight[heap[l].to(uint)]) ? r : l
+            if weight[heap[sm].to(uint)] < weight[heap[cur].to(uint)] {
+                let tmp = heap[cur]; heap[cur] = heap[sm]; heap[sm] = tmp
+                cur = sm
+            } else {
+                break
+            }
+        }
     }
 
     let depths: [u8 x 288] = { 0... }

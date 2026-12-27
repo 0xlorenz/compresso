@@ -187,42 +187,16 @@ struct FilterSpec {
 
 fn verify_check_buf(check_type: u8, expected: local &[u8], out: ByteBuffer, start: uint, len: uint) !Error {
     if check_type == 0x00 : return
-    let chunk: [u8 x 4096] = { 0... }
-    let chunk_s: local &[u8] = chunk
+    let payload = out.view(start, len)
     if check_type == 0x01 {
         let exp = read_u32_le(expected, 0)
-        let c: u32 = 0
-        let off: uint = 0
-        while off < len {
-            let take = len - off
-            if take > 4096 : take = 4096
-            each 0 .. take as i { chunk[i] = out.get(start + off + i) }
-            c = compress.crc32(chunk_s.view(0, take), c)
-            off += take
-        }
-        if c != exp : throw .checksum
+        if compress.crc32(payload) != exp : throw .checksum
     } else if check_type == 0x04 {
         let exp = read_u64_le(expected, 0)
-        let c: u64 = 0
-        let off: uint = 0
-        while off < len {
-            let take = len - off
-            if take > 4096 : take = 4096
-            each 0 .. take as i { chunk[i] = out.get(start + off + i) }
-            c = crc64(chunk_s.view(0, take), c)
-            off += take
-        }
-        if c != exp : throw .checksum
+        if crc64(payload, 0) != exp : throw .checksum
     } else if check_type == 0x0a {
         let h = crypto.Sha256 {}
-        let off: uint = 0
-        while off < len {
-            let take = len - off
-            if take > 4096 : take = 4096
-            each 0 .. take as i { chunk[i] = out.get(start + off + i) }
-            h.update(chunk_s.view(0, take))
-            off += take
-        }
+        h.update(payload)
         let digest: [u8 x 32] = { 0... }
         h.finish(digest)
         each 0 .. 32 as i {
@@ -562,6 +536,19 @@ fn compress_xz_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Error {
     }
 }
 
+global thread_xz_dec_scratch: ?ByteBuffer (null)
+
+fn get_xz_dec_scratch(min_cap: uint) ByteBuffer {
+    let buf = thread_xz_dec_scratch
+    if isset(buf) {
+        if buf.size < min_cap : buf.ensure_capacity(min_cap)
+        return buf
+    }
+    let made = ByteBuffer.new(min_cap)
+    thread_xz_dec_scratch = made
+    return made
+}
+
 /// Decompresses an `.xz` stream (including concatenated streams, Delta/BCJ filters, and CRC32/CRC64/SHA-256 checks).
 ///
 /// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
@@ -570,9 +557,12 @@ fn compress_xz_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Error {
     let init = data.length * 4 + 64
     if max_size > 0 && init > max_size : init = max_size
     if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
-    let out = ByteBuffer.new(init)
-    decompress_xz_buf(data, out, limit) !>
-    return out.into_string()
+    let scratch = get_xz_dec_scratch(init)
+    scratch.clear()
+    decompress_xz_buf(data, scratch, limit) !>
+    let res = scratch.to_string()
+    scratch.clear()
+    return res
 }
 
 /// Decompresses an `.xz` stream into `out` and returns the number of decompressed bytes written.

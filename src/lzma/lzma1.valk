@@ -1,12 +1,82 @@
 use valk.io
+use valk.mem
 
-// LZMA1 decoder and encoder (raw stream and .lzma alone format).
+// LZMA1 decoder and encoder (raw stream and .lzma alone format) — flat-slice SIMD decode & encode.
 
 value LZMA_MAX_DICT_ALLOC (64 * 1024 * 1024)
 
-// Core LZMA1 decoder operating directly on `out` as its sliding history window.
-// `dict_origin` marks the start of the current dictionary in `out` (reset on LZMA2 dict reset).
-// When `expected_out` is `null`, decodes until the end-of-stream marker (dist == 0xffffffff).
+fn lzma_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, match_len: uint) $inline {
+    let mstart = op - dist
+    let dlen = dst.length
+    if $likely(dist >= 16) {
+        if $likely(match_len <= 16 && op + 16 <= dlen) {
+            $store(dst, op, $load[u8x16](dst, mstart))
+            return
+        }
+        if $likely(match_len <= 32 && op + 32 <= dlen) {
+            $store(dst, op, $load[u8x16](dst, mstart))
+            $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
+            return
+        }
+        if dist >= match_len {
+            mem.copy(dst.view(mstart, match_len), dst.view(op, match_len))
+            return
+        }
+        let k: uint = 0
+        while k + 16 <= match_len {
+            $store(dst, op + k, $load[u8x16](dst, mstart + k))
+            k += 16
+        }
+        while k < match_len {
+            dst[op + k] = dst[mstart + k]
+            k += 1
+        }
+        return
+    }
+    if $likely(dist >= 8) {
+        let k: uint = 0
+        while k + 8 <= match_len {
+            $store(dst, op + k, $load[u8x8](dst, mstart + k))
+            k += 8
+        }
+        while k < match_len {
+            dst[op + k] = dst[mstart + k]
+            k += 1
+        }
+        return
+    }
+    if dist == 1 {
+        mem.fill(dst.view(op, match_len), dst[mstart])
+        return
+    }
+    each 0 .. match_len as i {
+        dst[op + i] = dst[mstart + i]
+    }
+}
+
+fn lzma_match_len_simd(data: local &[u8], a: uint, b: uint, max_ml: uint, start: uint) uint $inline {
+    let m = start
+    while m + 16 <= max_ml {
+        let eq = $mask_bits($eq($load[u8x16](data, a + m), $load[u8x16](data, b + m)))
+        if eq != 0xffff {
+            return m + (eq ^ 0xffff).trailing_zeros()
+        }
+        m += 16
+    }
+    while m + 8 <= max_ml {
+        let eq = $mask_bits($eq($load[u8x8](data, a + m), $load[u8x8](data, b + m)))
+        if eq != 0xff {
+            return m + (eq ^ 0xff).trailing_zeros()
+        }
+        m += 8
+    }
+    while m < max_ml && data[a + m] == data[b + m] {
+        m += 1
+    }
+    return m
+}
+
+// Core LZMA1 decoder operating directly on a flat mutable slice of `out`.
 fn decode_lzma1_core(
     st: LzmaState,
     data: local &[u8],
@@ -23,67 +93,81 @@ fn decode_lzma1_core(
     rd_init(&rd) !>
 
     let chunk_start = out.length
+    let op = chunk_start
     let max_dict = dict_size < 4096 ? 4096.to(uint) : dict_size.to(uint)
 
+    // Pre-size buffer for direct flat-slice writes (+ 32 bytes SIMD headroom)
+    let init_end = isset(expected_out) ? (chunk_start + expected_out + 32) : (chunk_start + (in_end - in_start) * 4 + 256)
+    if init_end > chunk_start + 32 * 1024 * 1024 && !isset(expected_out) : init_end = chunk_start + 16 * 1024 * 1024
+    if out.size < init_end : out.ensure_capacity(init_end)
+    out.resize(out.size)
+    let dst = out.view(0, out.length)
+
     while true {
-        let produced = out.length - chunk_start
+        let produced = op - chunk_start
         if isset(expected_out) {
             if produced >= expected_out : break
         }
 
-        let total_dict_pos = out.length - dict_origin
+        let total_dict_pos = op - dict_origin
         let pos_state = total_dict_pos & st.pb_mask
         let state_pos_idx = (st.state << 4) + pos_state
 
-        if (rd_bit(&rd, st.is_match, state_pos_idx) !>) == 0 {
-            // Literal
-            if out.length >= limit : throw .too_large
-            let prev_byte: u8 = total_dict_pos > 0 ? out.get(out.length - 1) : 0
+        if (rd_bit(&rd, st.is_match, state_pos_idx) ! { out.truncate(op); throw E }) == 0 {
+            if $unlikely(op >= limit) { out.truncate(op); throw .too_large }
+            if $unlikely(op + 32 > dst.length) {
+                out.resize(dst.length * 2 + 64)
+                dst = out.view(0, out.length)
+            }
+            let prev_byte: u8 = total_dict_pos > 0 ? dst[op - 1] : 0
             let base = st.lit_base(total_dict_pos, prev_byte)
             let sym: uint = 1
 
             if st.state >= 7 {
-                // Matched literal mode
                 let dist = st.rep0.to(uint) + 1
-                if dist > total_dict_pos : throw .invalid_input
-                let match_byte = out.get(out.length - dist).to(uint)
+                if $unlikely(dist > total_dict_pos) { out.truncate(op); throw .invalid_input }
+                let match_byte = dst[op - dist].to(uint)
                 while sym < 0x100 {
                     let match_bit = (match_byte >> 7) & 1
                     match_byte = match_byte << 1
-                    let bit = rd_bit_arr(&rd, st.lit_probs, base + ((1 + match_bit) << 8) + sym) !>
+                    let bit = rd_bit_arr(&rd, st.lit_probs, base + ((1 + match_bit) << 8) + sym) ! { out.truncate(op); throw E }
                     sym = (sym << 1) | bit
                     if match_bit != bit : break
                 }
             }
 
             while sym < 0x100 {
-                let bit = rd_bit_arr(&rd, st.lit_probs, base + sym) !>
+                let bit = rd_bit_arr(&rd, st.lit_probs, base + sym) ! { out.truncate(op); throw E }
                 sym = (sym << 1) | bit
             }
 
-            out.write_byte((sym - 0x100).to(u8))
+            dst[op] = (sym - 0x100).to(u8)
+            op += 1
             st.state = state_update_char(st.state)
         } else {
             let match_len: uint = 0
 
-            if (rd_bit(&rd, st.is_rep, st.state) !>) == 1 {
-                // Repeated distance match
-                if (rd_bit(&rd, st.is_rep_g0, st.state) !>) == 0 {
-                    if (rd_bit(&rd, st.is_rep0_long, state_pos_idx) !>) == 0 {
-                        // ShortRep (1 byte at rep0)
+            if (rd_bit(&rd, st.is_rep, st.state) ! { out.truncate(op); throw E }) == 1 {
+                if (rd_bit(&rd, st.is_rep_g0, st.state) ! { out.truncate(op); throw E }) == 0 {
+                    if (rd_bit(&rd, st.is_rep0_long, state_pos_idx) ! { out.truncate(op); throw E }) == 0 {
                         let dist = st.rep0.to(uint) + 1
-                        if dist > total_dict_pos : throw .invalid_input
-                        if out.length >= limit : throw .too_large
-                        out.write_byte(out.get(out.length - dist))
+                        if $unlikely(dist > total_dict_pos) { out.truncate(op); throw .invalid_input }
+                        if $unlikely(op >= limit) { out.truncate(op); throw .too_large }
+                        if $unlikely(op + 32 > dst.length) {
+                            out.resize(dst.length * 2 + 64)
+                            dst = out.view(0, out.length)
+                        }
+                        dst[op] = dst[op - dist]
+                        op += 1
                         st.state = state_update_short_rep(st.state)
                         continue
                     }
                 } else {
                     let dist_val: u32 = 0
-                    if (rd_bit(&rd, st.is_rep_g1, st.state) !>) == 0 {
+                    if (rd_bit(&rd, st.is_rep_g1, st.state) ! { out.truncate(op); throw E }) == 0 {
                         dist_val = st.rep1
                     } else {
-                        if (rd_bit(&rd, st.is_rep_g2, st.state) !>) == 0 {
+                        if (rd_bit(&rd, st.is_rep_g2, st.state) ! { out.truncate(op); throw E }) == 0 {
                             dist_val = st.rep2
                         } else {
                             dist_val = st.rep3
@@ -94,68 +178,68 @@ fn decode_lzma1_core(
                     st.rep1 = st.rep0
                     st.rep0 = dist_val
                 }
-                match_len = LZMA_MATCH_MIN_LEN + (st.rep_len_coder.decode(&rd, pos_state) !>)
+                match_len = LZMA_MATCH_MIN_LEN + (st.rep_len_coder.decode(&rd, pos_state) ! { out.truncate(op); throw E })
                 st.state = state_update_rep(st.state)
             } else {
-                // Normal match
                 st.rep3 = st.rep2
                 st.rep2 = st.rep1
                 st.rep1 = st.rep0
-                match_len = LZMA_MATCH_MIN_LEN + (st.len_coder.decode(&rd, pos_state) !>)
+                match_len = LZMA_MATCH_MIN_LEN + (st.len_coder.decode(&rd, pos_state) ! { out.truncate(op); throw E })
                 st.state = state_update_match(st.state)
 
                 let pstate = len_to_pos_state(match_len)
-                let slot = rd_bit_tree(&rd, st.pos_slot, pstate << 6, 6) !>
+                let slot = rd_bit_tree(&rd, st.pos_slot, pstate << 6, 6) ! { out.truncate(op); throw E }
                 if slot < LZMA_START_POS_MODEL {
                     st.rep0 = slot.to(u32)
                 } else {
                     let num_direct = (slot >> 1) - 1
                     let dist_val: u32 = ((2 | (slot & 1)) << num_direct).to(u32)
                     if slot < LZMA_END_POS_MODEL {
-                        let rev = rd_reverse_bit_tree(&rd, st.pos_decoders, dist_val.to(uint) - slot, num_direct) !>
+                        let rev = rd_reverse_bit_tree(&rd, st.pos_decoders, dist_val.to(uint) - slot, num_direct) ! { out.truncate(op); throw E }
                         dist_val += rev.to(u32)
                     } else {
-                        let direct = rd_direct_bits(&rd, num_direct - LZMA_NUM_ALIGN_BITS) !>
+                        let direct = rd_direct_bits(&rd, num_direct - LZMA_NUM_ALIGN_BITS) ! { out.truncate(op); throw E }
                         dist_val += (direct << LZMA_NUM_ALIGN_BITS).to(u32)
-                        let align = rd_reverse_bit_tree(&rd, st.pos_align, 0, LZMA_NUM_ALIGN_BITS) !>
+                        let align = rd_reverse_bit_tree(&rd, st.pos_align, 0, LZMA_NUM_ALIGN_BITS) ! { out.truncate(op); throw E }
                         dist_val += align.to(u32)
                     }
                     st.rep0 = dist_val
                 }
 
-                // End-of-payload marker
                 if st.rep0 == 0xffffffff {
                     if isset(expected_out) {
-                        if out.length - chunk_start != expected_out : throw .invalid_input
+                        if op - chunk_start != expected_out { out.truncate(op); throw .invalid_input }
                     }
                     break
                 }
             }
 
             let dist = st.rep0.to(uint) + 1
-            if dist > total_dict_pos || dist > max_dict : throw .invalid_input
+            if $unlikely(dist > total_dict_pos || dist > max_dict) { out.truncate(op); throw .invalid_input }
             if isset(expected_out) {
-                if match_len > expected_out - (out.length - chunk_start) : throw .invalid_input
+                if $unlikely(match_len > expected_out - (op - chunk_start)) { out.truncate(op); throw .invalid_input }
             }
-            if match_len > limit - out.length : throw .too_large
+            if $unlikely(match_len > limit - op) { out.truncate(op); throw .too_large }
 
-            let mstart = out.length - dist
-            if dist == 1 {
-                out.fill(out.get(mstart), match_len)
-            } else {
-                out.ensure_capacity(out.length + match_len)
-                each 0 .. match_len as i {
-                    out.write_byte(out.get(mstart + i))
-                }
+            if $unlikely(op + match_len + 32 > dst.length) {
+                let need = op + match_len + 32
+                let grown = dst.length * 2
+                if grown < need : grown = need
+                out.resize(grown)
+                dst = out.view(0, out.length)
             }
+
+            lzma_copy_match_fast(dst, op, dist, match_len)
+            op += match_len
         }
     }
 
+    out.truncate(op)
     if require_exact_end {
         if rd.code != 0 || rd.pos != in_end : throw .invalid_input
     }
 
-    return out.length - chunk_start
+    return op - chunk_start
 }
 
 // --- LZMA1 Encoder ---
@@ -316,10 +400,7 @@ fn encode_lzma1_core(
                 if d <= rel_pos && d <= eff_dict {
                     let src = pos - d
                     if data[src] == data[pos] {
-                        let mlen: uint = 1
-                        while mlen < max_ml && data[src + mlen] == data[pos + mlen] {
-                            mlen += 1
-                        }
+                        let mlen = lzma_match_len_simd(data, src, pos, max_ml, 1)
                         if mlen > best_rep_len && (mlen >= 2 || ri == 0) {
                             best_rep_len = mlen
                             best_rep_idx = ri
@@ -348,10 +429,7 @@ fn encode_lzma1_core(
 
                     if data[cpos] == data[pos] && data[cpos + 1] == data[pos + 1] && data[cpos + 2] == data[pos + 2] {
                         if best_len < 3 || data[cpos + best_len] == data[pos + best_len] {
-                            let mlen: uint = 3
-                            while mlen < max_ml && data[cpos + mlen] == data[pos + mlen] {
-                                mlen += 1
-                            }
+                            let mlen = lzma_match_len_simd(data, cpos, pos, max_ml, 3)
                             if mlen > best_len {
                                 best_len = mlen
                                 best_dist = dist
@@ -551,6 +629,19 @@ fn decompress_alone_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error 
     }
 }
 
+global thread_lzma_dec_scratch: ?ByteBuffer (null)
+
+fn get_lzma_dec_scratch(min_cap: uint) ByteBuffer {
+    let buf = thread_lzma_dec_scratch
+    if isset(buf) {
+        if buf.size < min_cap : buf.ensure_capacity(min_cap)
+        return buf
+    }
+    let made = ByteBuffer.new(min_cap)
+    thread_lzma_dec_scratch = made
+    return made
+}
+
 /// Decompresses a `.lzma` (LZMA-Alone) stream.
 ///
 /// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
@@ -559,9 +650,12 @@ fn decompress_alone_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error 
     let init = data.length * 4 + 64
     if max_size > 0 && init > max_size : init = max_size
     if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
-    let out = ByteBuffer.new(init)
-    decompress_alone_buf(data, out, limit) !>
-    return out.into_string()
+    let scratch = get_lzma_dec_scratch(init)
+    scratch.clear()
+    decompress_alone_buf(data, scratch, limit) !>
+    let res = scratch.to_string()
+    scratch.clear()
+    return res
 }
 
 /// Decompresses a `.lzma` stream into `out` and returns the number of decompressed bytes written.
