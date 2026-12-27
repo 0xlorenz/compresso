@@ -12,6 +12,10 @@ value LZO_M2_MAX_LEN (8)
 value LZO_M3_MAX_LEN (33)
 value LZO_M4_MAX_LEN (9)
 
+fn read_u32_fast(data: local &[u8], off: uint) u32 $inline {
+    return $extract($bitcast[u32x2]($load[u8x8](data, off)), 0)
+}
+
 fn read_u32_le(data: local &[u8], off: uint) u32 $inline {
     return data[off].to(u32)
         | (data[off + 1].to(u32) << 8)
@@ -187,10 +191,10 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
     let has_prev_match = false
     let state_pos: uint = 0
 
-    table[lzo_hash(read_u32_le(data, 0))] = 1
-    table[lzo_hash(read_u32_le(data, 1))] = 2
-    table[lzo_hash(read_u32_le(data, 2))] = 3
-    table[lzo_hash(read_u32_le(data, 3))] = 4
+    table[lzo_hash(read_u32_fast(data, 0))] = 1
+    table[lzo_hash(read_u32_fast(data, 1))] = 2
+    table[lzo_hash(read_u32_fast(data, 2))] = 3
+    table[lzo_hash(read_u32_fast(data, 3))] = 4
 
     while ip < ip_limit {
         let skip: uint = 32
@@ -198,7 +202,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         let found = false
 
         while ip < ip_limit {
-            let v = read_u32_le(data, ip)
+            let v = read_u32_fast(data, ip)
             let h = lzo_hash(v)
             let prev = table[h].to(uint)
             table[h] = (ip + 1).to(u32)
@@ -206,7 +210,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
             if prev > 0 {
                 let cand = prev - 1
                 let dist = ip - cand
-                if dist <= LZO_M4_MAX_OFFSET && read_u32_le(data, cand) == v {
+                if dist <= LZO_M4_MAX_OFFSET && read_u32_fast(data, cand) == v {
                     m_pos = cand
                     found = true
                     break
@@ -286,7 +290,7 @@ fn emit_long_lits_in(src: local &[u8], start: uint, t: uint, dst: local mut &[u8
         ip += m_len
         ii = ip
         if ip < ip_limit {
-            table[lzo_hash(read_u32_le(data, ip - 2))] = (ip - 1).to(u32)
+            table[lzo_hash(read_u32_fast(data, ip - 2))] = (ip - 1).to(u32)
         }
     }
 

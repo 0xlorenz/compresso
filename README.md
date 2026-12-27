@@ -69,19 +69,19 @@ In-memory round-trip on 2.0 MiB of Valk source + docs (`valk build --release`, 1
 
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
-| `lz4_block` | 32.5% | 778 MB/s | 2,167 MB/s | `liblz4` (C) | 29.5% | 936 MB/s | 5,608 MB/s |
-| `lz4_block_in` (0-alloc) | 32.5% | 838 MB/s | 3,331 MB/s | `liblz4` (C) | 29.5% | 936 MB/s | 5,608 MB/s |
-| `lz4_frame` | 32.5% | 677 MB/s | 2,042 MB/s | — | — | — | — |
-| `snappy_block` | 31.8% | 774 MB/s | 1,504 MB/s | `libsnappy` (C++) | 31.6% | 853 MB/s | 1,903 MB/s |
-| `snappy_framed` | 31.8% | 591 MB/s | 913 MB/s | — | — | — | — |
-| `lzo1x` | 29.2% | 686 MB/s | **1,697 MB/s** | `liblzo2` (C) | 33.1% | 818 MB/s | 906 MB/s |
-| `lzw_tiff` | 40.2% | **162 MB/s** | **261 MB/s** | Go `compress/lzw` | 40.2% | 132 MB/s | 204 MB/s |
-| `deflate64_6` | 17.9% | 101 MB/s | 1,117 MB/s | — | — | — | — |
-| `brotli_4` | 4.0% | **1,722 MB/s** | 3,525 MB/s | `libbrotli` (C, q=4) | 3.0% | 711 MB/s | 3,677 MB/s |
-| `bzip2_9` | 7.2% | **28.3 MB/s** | **107.9 MB/s** | `libbz2` (C, -9) | 7.2% | 22.0 MB/s | 84.8 MB/s |
-| `bzip2_9` (Go ref) | — | — | — | Go `compress/bzip2` | 7.2% | n/a | 78.2 MB/s |
-| `lzma_3` | 3.1% | **399 MB/s** | 748 MB/s | `liblzma` (C, -3) | 2.7% | 102 MB/s | 1,329 MB/s |
-| `xz_3` | 3.3% | **345 MB/s** | 558 MB/s | `liblzma/xz` (C, -3) | 2.7% | 103 MB/s | 1,402 MB/s |
+| `lz4_block` | 32.3% | 869 MB/s | 2,756 MB/s | `liblz4` (C) | 29.2% | 897 MB/s | 5,946 MB/s |
+| `lz4_block_in` (0-alloc) | 32.3% | **913 MB/s** | 4,066 MB/s | `liblz4` (C) | 29.2% | 897 MB/s | 5,946 MB/s |
+| `lz4_frame` | 32.3% | 682 MB/s | 2,509 MB/s | — | — | — | — |
+| `snappy_block` | 31.8% | 820 MB/s | 1,599 MB/s | `libsnappy` (C++) | 31.6% | 828 MB/s | 1,916 MB/s |
+| `snappy_framed` | 31.8% | 627 MB/s | 915 MB/s | — | — | — | — |
+| `lzo1x` | **29.1%** | 701 MB/s | **1,763 MB/s** | `liblzo2` (C) | 33.0% | 811 MB/s | 896 MB/s |
+| `lzw_tiff` | 39.9% | **163 MB/s** | **265 MB/s** | Go `compress/lzw` | 39.9% | 129 MB/s | 188 MB/s |
+| `deflate64_6` | 17.7% | 103 MB/s | 1,133 MB/s | — | — | — | — |
+| `brotli_4` | 4.2% | **1,668 MB/s** | **3,523 MB/s** | `libbrotli` (C, q=4) | 3.1% | 653 MB/s | 2,770 MB/s |
+| `bzip2_9` | 7.3% | **27.5 MB/s** | **108.5 MB/s** | `libbz2` (C, -9) | 7.3% | 21.7 MB/s | 82.8 MB/s |
+| `bzip2_9` (Go ref) | — | — | — | Go `compress/bzip2` | 7.3% | n/a | 70.7 MB/s |
+| `lzma_3` | 3.2% | **403 MB/s** | 676 MB/s | `liblzma` (C, -3) | 2.8% | 92 MB/s | 1,227 MB/s |
+| `xz_3` | 3.4% | **326 MB/s** | 559 MB/s | `liblzma/xz` (C, -3) | 2.8% | 99 MB/s | 1,295 MB/s |
 
 </details>
 
