@@ -62,28 +62,25 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 - **Typed errors** — Every namespace exposes `Error` (`invalid_input`, `checksum`, `truncated`, `too_large`, `unsupported`, `io(io.IoError)`).
 - **Interoperability verified** — Tested bidirectionally against `liblz4`, `libsnappy`, `liblzo2`, `bzip2`, `xz`, `lzma`, and `brotli`.
 
-<details>
-<summary><strong>Benchmarks</strong></summary>
+## Benchmarks
 
-In-memory round-trip on 2.0 MiB of Valk source + docs (`valk build --release`, 100% safe Valk with 0 `@unsafe` blocks) vs. native C/C++ shared libraries and Go stdlib. Reproduce with `python3 bench/bench.py`.
+In-memory round-trip on 2.0 MiB of Valk source + docs compiled with **Valk 0.12.3** (`valk build --release`, 100% safe Valk with zero `@unsafe` blocks and zero `unproven-bounds` warnings) on an AMD Ryzen 5 7600X vs. native C/C++ shared libraries and Go stdlib. Reproduce with `python3 bench/bench.py`.
 
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
-| `lz4_block` | 32.3% | 869 MB/s | 2,756 MB/s | `liblz4` (C) | 29.2% | 897 MB/s | 5,946 MB/s |
-| `lz4_block_in` (0-alloc) | 32.3% | **913 MB/s** | 4,066 MB/s | `liblz4` (C) | 29.2% | 897 MB/s | 5,946 MB/s |
-| `lz4_frame` | 32.3% | 682 MB/s | 2,509 MB/s | — | — | — | — |
-| `snappy_block` | 31.8% | 820 MB/s | 1,599 MB/s | `libsnappy` (C++) | 31.6% | 828 MB/s | 1,916 MB/s |
-| `snappy_framed` | 31.8% | 627 MB/s | 915 MB/s | — | — | — | — |
-| `lzo1x` | **29.1%** | 701 MB/s | **1,763 MB/s** | `liblzo2` (C) | 33.0% | 811 MB/s | 896 MB/s |
-| `lzw_tiff` | 39.9% | **163 MB/s** | **265 MB/s** | Go `compress/lzw` | 39.9% | 129 MB/s | 188 MB/s |
-| `deflate64_6` | 17.7% | 103 MB/s | 1,133 MB/s | — | — | — | — |
-| `brotli_4` | 4.2% | **1,668 MB/s** | **3,523 MB/s** | `libbrotli` (C, q=4) | 3.1% | 653 MB/s | 2,770 MB/s |
-| `bzip2_9` | 7.3% | **27.5 MB/s** | **108.5 MB/s** | `libbz2` (C, -9) | 7.3% | 21.7 MB/s | 82.8 MB/s |
-| `bzip2_9` (Go ref) | — | — | — | Go `compress/bzip2` | 7.3% | n/a | 70.7 MB/s |
-| `lzma_3` | 3.2% | **403 MB/s** | 676 MB/s | `liblzma` (C, -3) | 2.8% | 92 MB/s | 1,227 MB/s |
-| `xz_3` | 3.4% | **326 MB/s** | 559 MB/s | `liblzma/xz` (C, -3) | 2.8% | 99 MB/s | 1,295 MB/s |
-
-</details>
+| `lz4_block` | 30.2% | 855 MB/s | 3,730 MB/s | `liblz4` (C) | 29.4% | 862 MB/s | 6,121 MB/s |
+| `lz4_block_in` (0-alloc) | 30.2% | **900 MB/s** | 5,285 MB/s | `liblz4` (C) | 29.4% | 862 MB/s | 6,121 MB/s |
+| `lz4_frame` | 30.2% | 710 MB/s | 3,129 MB/s | — | — | — | — |
+| `snappy_block` | 31.6% | **834 MB/s** | 1,646 MB/s | `libsnappy` (C++) | 31.5% | 806 MB/s | 1,818 MB/s |
+| `snappy_framed` | 31.7% | 784 MB/s | 1,385 MB/s | — | — | — | — |
+| `lzo1x` | **29.3%** | 714 MB/s | **1,543 MB/s** | `liblzo2` (C) | 32.7% | 788 MB/s | 869 MB/s |
+| `lzw_tiff` | 39.4% | **164 MB/s** | **257 MB/s** | Go `compress/lzw` | 39.4% | 136 MB/s | 201 MB/s |
+| `deflate64_6` | 17.9% | 115 MB/s | 1,145 MB/s | — | — | — | — |
+| `brotli_4` | 4.6% | **1,664 MB/s** | **3,239 MB/s** | `libbrotli` (C, q=4) | 3.5% | 603 MB/s | 2,995 MB/s |
+| `bzip2_9` | 7.7% | **27.2 MB/s** | **107.6 MB/s** | `libbz2` (C, -9) | 7.6% | 22.3 MB/s | 91.5 MB/s |
+| `bzip2_9` (Go ref) | — | — | — | Go `compress/bzip2` | 7.6% | n/a | 78.4 MB/s |
+| `lzma_3` | 3.6% | **420 MB/s** | 985 MB/s | `liblzma` (C, -3) | 3.1% | 100 MB/s | 1,229 MB/s |
+| `xz_3` | 3.6% | **396 MB/s** | 951 MB/s | `liblzma/xz` (C, -3) | 3.1% | 102 MB/s | 1,253 MB/s |
 
 ## Development
 
