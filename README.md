@@ -64,8 +64,6 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 
 ## Benchmarks
 
-2 MiB of source/docs text on a Ryzen 5 7600X (`python3 bench/bench.py`).
-
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
 | `lz4` | 30.2% | 916 MB/s | 6,577 MB/s | `liblz4` (C) | 29.4% | 934 MB/s | 7,096 MB/s |
