@@ -160,6 +160,166 @@ fn rd_reverse_bit_tree(rd: local mut &RangeDecoder, probs: local mut &[u16], bas
     return sym
 }
 
+// --- Fast Zero-Throw Range Decoder (used when >= 64 input bytes remain) ---
+
+local struct FastRd {
+    data: local &[u8]
+    ip: uint (0)
+    range: u32 (0xffffffff)
+    code: u32 (0)
+}
+
+// Branch-threading bit decode for control-flow decisions (is_match, is_rep, choice).
+fn frd_bit(rd: local mut &FastRd, probs: local mut &[u16], idx: uint) uint $inline {
+    let range = rd.*.range
+    let code = rd.*.code
+    let prob = probs[idx].to(u32)
+    let bound = (range >> RC_BIT_MODEL_BITS) * prob
+    if code < bound {
+        range = bound
+        probs[idx] = (prob + ((RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS)).to(u16)
+        if range < RC_TOP_VALUE {
+            let p = rd.*.ip
+            let d = rd.*.data
+            if $likely(p < d.length) {
+                range = range << 8
+                code = (code << 8) | d[p].to(u32)
+                rd.*.ip = p + 1
+            }
+        }
+        rd.*.range = range
+        rd.*.code = code
+        return 0
+    } else {
+        range -= bound
+        code -= bound
+        probs[idx] = (prob - (prob >> RC_MOVE_BITS)).to(u16)
+        if range < RC_TOP_VALUE {
+            let p = rd.*.ip
+            let d = rd.*.data
+            if $likely(p < d.length) {
+                range = range << 8
+                code = (code << 8) | d[p].to(u32)
+                rd.*.ip = p + 1
+            }
+        }
+        rd.*.range = range
+        rd.*.code = code
+        return 1
+    }
+}
+
+// Branchless CMOV bit decode for high-entropy tree bits (literals, len, pos_slot, pos_decoders, align).
+fn frd_bit_tree(rd: local mut &FastRd, probs: local mut &[u16], idx: uint) uint $inline {
+    let range = rd.*.range
+    let code = rd.*.code
+    let prob = probs[idx].to(u32)
+    let bound = (range >> RC_BIT_MODEL_BITS) * prob
+    let is1 = code >= bound
+    let new_range = is1 ? (range - bound) : bound
+    let new_code = is1 ? (code - bound) : code
+    let p0 = prob + ((RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS)
+    let p1 = prob - (prob >> RC_MOVE_BITS)
+    probs[idx] = (is1 ? p1 : p0).to(u16)
+    if new_range < RC_TOP_VALUE {
+        let p = rd.*.ip
+        let d = rd.*.data
+        if $likely(p < d.length) {
+            new_range = new_range << 8
+            new_code = (new_code << 8) | d[p].to(u32)
+            rd.*.ip = p + 1
+        }
+    }
+    rd.*.range = new_range
+    rd.*.code = new_code
+    return is1 ? 1 : 0
+}
+
+fn frd_direct_bits(rd: local mut &FastRd, count: uint) uint $inline {
+    let res: uint = 0
+    let range = rd.*.range
+    let code = rd.*.code
+    let n = count
+    while n > 0 {
+        range = range >> 1
+        let t = (code - range) >> 31
+        code -= range & (t - 1)
+        res = (res << 1) | (1 - t.to(uint))
+        if range < RC_TOP_VALUE {
+            let p = rd.*.ip
+            let d = rd.*.data
+            if $likely(p < d.length) {
+                range = range << 8
+                code = (code << 8) | d[p].to(u32)
+                rd.*.ip = p + 1
+            }
+        }
+        n -= 1
+    }
+    rd.*.range = range
+    rd.*.code = code
+    return res
+}
+
+fn frd_reverse_bit_tree(rd: local mut &FastRd, probs: local mut &[u16], base_off: uint, num_bits: uint) uint $inline {
+    let m: uint = 1
+    let sym: uint = 0
+    each 0 .. num_bits as i {
+        let idx = base_off + m
+        if $unlikely(idx >= probs.length) : return sym
+        let bit = frd_bit_tree(rd, probs, idx)
+        m = (m << 1) | bit
+        sym = sym | (bit << i)
+    }
+    return sym
+}
+
+fn frd_align_bits(rd: local mut &FastRd, probs: local mut &[u16 x 16]) uint $inline {
+    let m: uint = 1
+    let b0 = frd_bit_tree(rd, probs, m)
+    m = (m << 1) | b0
+    let b1 = frd_bit_tree(rd, probs, m)
+    m = (m << 1) | b1
+    let b2 = frd_bit_tree(rd, probs, m)
+    m = (m << 1) | b2
+    let b3 = frd_bit_tree(rd, probs, m)
+    return b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+}
+
+fn frd_pos_slot(rd: local mut &FastRd, probs: local mut &[u16 x 256], pstate: uint) uint $inline {
+    let b = (pstate & 3) << 6
+    let m: uint = 1
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    m = (m << 1) | frd_bit_tree(rd, probs, b + m)
+    return m - 64
+}
+
+fn fill_probs_u16(dst: local mut &[u16]) $inline {
+    let v16 = $splat[u16x16](RC_PROB_INIT)
+    let v8 = $splat[u16x8](RC_PROB_INIT)
+    let len = dst.length
+    let i: uint = 0
+    if len >= 16 {
+        let lim = len - 16
+        while i <= lim {
+            $store(dst, i, v16)
+            i += 16
+        }
+    }
+    if len >= 8 && i <= len - 8 {
+        $store(dst, i, v8)
+        i += 8
+    }
+    while i < len {
+        dst[i] = RC_PROB_INIT
+        i += 1
+    }
+}
+
 // --- Range Encoder ---
 
 class RangeEncoder {
@@ -267,13 +427,39 @@ class LenCoder {
     fn reset() {
         this.choice[0] = RC_PROB_INIT
         this.choice[1] = RC_PROB_INIT
-        each 0 .. 128 as i {
-            this.low[i] = RC_PROB_INIT
-            this.mid[i] = RC_PROB_INIT
+        fill_probs_u16(this.low)
+        fill_probs_u16(this.mid)
+        fill_probs_u16(this.high)
+    }
+
+    fn decode_fast(rd: local mut &FastRd, pos_state: uint) uint $inline {
+        let ps = pos_state & 15
+        if frd_bit(rd, this.choice, 0) == 0 {
+            let b = ps << 3
+            let m: uint = 1
+            m = (m << 1) | frd_bit_tree(rd, this.low, b + m)
+            m = (m << 1) | frd_bit_tree(rd, this.low, b + m)
+            m = (m << 1) | frd_bit_tree(rd, this.low, b + m)
+            return m - 8
         }
-        each 0 .. 256 as i {
-            this.high[i] = RC_PROB_INIT
+        if frd_bit(rd, this.choice, 1) == 0 {
+            let b = ps << 3
+            let m: uint = 1
+            m = (m << 1) | frd_bit_tree(rd, this.mid, b + m)
+            m = (m << 1) | frd_bit_tree(rd, this.mid, b + m)
+            m = (m << 1) | frd_bit_tree(rd, this.mid, b + m)
+            return m
         }
+        let m: uint = 1
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        m = (m << 1) | frd_bit_tree(rd, this.high, m)
+        return 16 + (m - 256)
     }
 
     fn decode(rd: local mut &RangeDecoder, pos_state: uint) uint !Error {
@@ -343,19 +529,17 @@ class LzmaState {
         this.rep2 = 0
         this.rep3 = 0
 
-        each 0 .. 192 as i {
-            this.is_match[i] = RC_PROB_INIT
-            this.is_rep0_long[i] = RC_PROB_INIT
-        }
+        fill_probs_u16(this.is_match)
+        fill_probs_u16(this.is_rep0_long)
         each 0 .. 12 as i {
             this.is_rep[i] = RC_PROB_INIT
             this.is_rep_g0[i] = RC_PROB_INIT
             this.is_rep_g1[i] = RC_PROB_INIT
             this.is_rep_g2[i] = RC_PROB_INIT
         }
-        each 0 .. 256 as i { this.pos_slot[i] = RC_PROB_INIT }
-        each 0 .. 115 as i { this.pos_decoders[i] = RC_PROB_INIT }
-        each 0 .. 16 as i { this.pos_align[i] = RC_PROB_INIT }
+        fill_probs_u16(this.pos_slot)
+        fill_probs_u16(this.pos_decoders)
+        fill_probs_u16(this.pos_align)
         this.len_coder.reset()
         this.rep_len_coder.reset()
 
@@ -365,8 +549,7 @@ class LzmaState {
             this.lit_probs.reserve(need)
             each 0 .. need as _ { this.lit_probs.append(RC_PROB_INIT) }
         } else {
-            let lp_v = this.lit_probs.view()
-            each 0 .. lp_v.length as i { lp_v[i] = RC_PROB_INIT }
+            fill_probs_u16(this.lit_probs.view())
         }
     }
 

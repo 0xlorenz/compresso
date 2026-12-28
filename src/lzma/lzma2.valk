@@ -151,20 +151,24 @@ fn encode_lzma2_into_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Err
 
     // Use 48 KiB input chunks so compressed chunks reliably fit within LZMA2's 64 KiB compressed limit
     let chunk_step: uint = 49152
+    ws.state.reset()
+    let prev_failed = false
     while off < data.length {
         let take = data.length - off
         if take > chunk_step : take = chunk_step
 
-        // Reset LZMA1 probability state per chunk when emitting props or on first chunk,
-        // and fall back cleanly to an uncompressed chunk if compression expands data.
-        ws.state.reset()
+        // Keep warm probability state across chunks (mode = 0) unless a prior chunk fell back
+        // to uncompressed (which would leave state out of sync with the decoder).
+        if prev_failed {
+            ws.state.reset()
+        }
         chunk_buf.clear()
         encode_lzma1_core(ws, data, 0, off, off + take, dict_size, opts.level, chunk_buf, false, false)
 
         if chunk_buf.length < take && chunk_buf.length <= LZMA2_MAX_COMP_CHUNK {
             let u_m1 = take - 1
             let c_m1 = chunk_buf.length - 1
-            let mode: uint = first ? 3 : (need_props ? 2 : 1)
+            let mode: uint = first ? 3 : (need_props ? 2 : (prev_failed ? 1 : 0))
             let ctrl = 0x80 | (mode << 5) | ((u_m1 >> 16) & 0x1f)
             out.write_byte(ctrl.to(u8))
             write_u16_be(out, u_m1 & 0xffff)
@@ -175,11 +179,13 @@ fn encode_lzma2_into_buf(data: local &[u8], out: ByteBuffer, opts: Options) !Err
             }
             out.write(chunk_buf)
             first = false
+            prev_failed = false
         } else {
             out.write_byte(first ? 0x01 : 0x02)
             write_u16_be(out, take - 1)
             out.write(data.view(off, take))
             first = false
+            prev_failed = true
         }
         off += take
     }

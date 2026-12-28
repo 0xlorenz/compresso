@@ -9,6 +9,18 @@ fn lzma_copy_match_fast(dst: local mut &[u8], op: uint, dist: uint, match_len: u
     let dlen = dst.length
     if $unlikely(dist == 0 || dist > op || op > dlen || match_len > dlen - op) : return
     let mstart = op - dist
+    if $likely(dist >= 32 && dlen - op - match_len >= 32) {
+        if $likely(match_len <= 32) {
+            $store(dst, op, $load[u8x32](dst, mstart))
+            return
+        }
+        let k: uint = 0
+        while k < match_len {
+            $store(dst, op + k, $load[u8x32](dst, mstart + k))
+            k += 32
+        }
+        return
+    }
     if $likely(dist >= 16) {
         if $likely(match_len <= 16 && dlen - op >= 16) {
             $store(dst, op, $load[u8x16](dst, mstart))
@@ -105,8 +117,185 @@ fn decode_lzma1_core(
     out.resize(out.size)
     let dst = out.view(0, out.length)
     let lit_probs = st.lit_probs.view()
+    let pb_mask = st.pb_mask
+    let lp_mask = st.lp_mask
+    let lc = st.lc
+    let lc_shift = 8 - lc
+    let len_coder = st.len_coder
+    let rep_len_coder = st.rep_len_coder
 
-    while true {
+    // Fast non-throwing inner loop while >= 64 input bytes & >= 305 output bytes remain
+    let in_safe = in_end >= 64 ? (in_end - 64) : 0
+    let target_end = isset(expected_out) ? (chunk_start + expected_out) : limit
+    if target_end > limit : target_end = limit
+    let state = st.state
+    let rep0 = st.rep0
+    let rep1 = st.rep1
+    let rep2 = st.rep2
+    let rep3 = st.rep3
+    let frd = FastRd { data: data, ip: rd.pos, range: rd.range, code: rd.code }
+    let eopm = false
+
+    while frd.ip <= in_safe && op < target_end {
+        if $unlikely(op + LZMA_MATCH_MAX_LEN + 32 > dst.length) {
+            let need = op + LZMA_MATCH_MAX_LEN + 32
+            let grown = dst.length * 2
+            if grown < need : grown = need
+            out.resize(grown)
+            dst = out.view(0, out.length)
+        }
+        if $unlikely(dst.length < LZMA_MATCH_MAX_LEN + 32) : break
+        let fast_out_lim = dst.length - (LZMA_MATCH_MAX_LEN + 32)
+        if target_end < fast_out_lim : fast_out_lim = target_end
+        if target_end > LZMA_MATCH_MAX_LEN {
+            let safe_target = target_end - LZMA_MATCH_MAX_LEN
+            if safe_target < fast_out_lim : fast_out_lim = safe_target
+        } else {
+            break
+        }
+        if op >= fast_out_lim : break
+
+        while frd.ip <= in_safe && op < fast_out_lim {
+            let total_dict_pos = op - dict_origin
+            let pos_state = total_dict_pos & pb_mask
+            if $unlikely(state >= 12 || pos_state >= 16) {
+                st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                out.truncate(op); throw .invalid_input
+            }
+            let state_pos_idx = (state << 4) + pos_state
+
+            if frd_bit(&frd, st.is_match, state_pos_idx) == 0 {
+                let prev_byte: u8 = total_dict_pos > 0 && op >= 1 ? dst[op - 1] : 0
+                let base = (((total_dict_pos & lp_mask) << lc) + (prev_byte.to(uint) >> lc_shift)) * 768
+                if $unlikely(base > lit_probs.length || lit_probs.length - base < 768) {
+                    st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                    out.truncate(op); throw .invalid_input
+                }
+                let lsub = lit_probs.view(base, 768)
+                let sym: uint = 1
+                if $likely(state < 7) {
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                    sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym & 0xff)
+                } else {
+                    let dist = rep0.to(uint) + 1
+                    if $unlikely(dist > total_dict_pos || dist > op) {
+                        st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                        out.truncate(op); throw .invalid_input
+                    }
+                    let match_byte = dst[op - dist].to(uint)
+                    while sym < 0x100 {
+                        let match_bit = (match_byte >> 7) & 1
+                        match_byte = match_byte << 1
+                        let bit = frd_bit_tree(&frd, lsub, ((1 + match_bit) << 8) + sym)
+                        sym = (sym << 1) | bit
+                        if match_bit != bit : break
+                    }
+                    while sym < 0x100 {
+                        sym = (sym << 1) | frd_bit_tree(&frd, lsub, sym)
+                    }
+                }
+                dst[op] = (sym - 0x100).to(u8)
+                op += 1
+                state = state_update_char(state)
+            } else {
+                let match_len: uint = 0
+                if frd_bit(&frd, st.is_rep, state) == 1 {
+                    if frd_bit(&frd, st.is_rep_g0, state) == 0 {
+                        if frd_bit(&frd, st.is_rep0_long, state_pos_idx) == 0 {
+                            let dist = rep0.to(uint) + 1
+                            if $unlikely(dist > total_dict_pos || dist > op) {
+                                st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                                out.truncate(op); throw .invalid_input
+                            }
+                            dst[op] = dst[op - dist]
+                            op += 1
+                            state = state_update_short_rep(state)
+                            continue
+                        }
+                    } else {
+                        let dist_val: u32 = 0
+                        if frd_bit(&frd, st.is_rep_g1, state) == 0 {
+                            dist_val = rep1
+                        } else {
+                            if frd_bit(&frd, st.is_rep_g2, state) == 0 {
+                                dist_val = rep2
+                            } else {
+                                dist_val = rep3
+                                rep3 = rep2
+                            }
+                            rep2 = rep1
+                        }
+                        rep1 = rep0
+                        rep0 = dist_val
+                    }
+                    match_len = LZMA_MATCH_MIN_LEN + rep_len_coder.decode_fast(&frd, pos_state)
+                    state = state_update_rep(state)
+                } else {
+                    rep3 = rep2
+                    rep2 = rep1
+                    rep1 = rep0
+                    match_len = LZMA_MATCH_MIN_LEN + len_coder.decode_fast(&frd, pos_state)
+                    state = state_update_match(state)
+
+                    let pstate = len_to_pos_state(match_len)
+                    let slot = frd_pos_slot(&frd, st.pos_slot, pstate)
+                    if slot < LZMA_START_POS_MODEL {
+                        rep0 = slot.to(u32)
+                    } else {
+                        let num_direct = (slot >> 1) - 1
+                        let dist_val: u32 = ((2 | (slot & 1)) << num_direct).to(u32)
+                        if slot < LZMA_END_POS_MODEL {
+                            let rev = frd_reverse_bit_tree(&frd, st.pos_decoders, dist_val.to(uint) - slot, num_direct)
+                            dist_val += rev.to(u32)
+                        } else {
+                            let direct = frd_direct_bits(&frd, num_direct - LZMA_NUM_ALIGN_BITS)
+                            dist_val += (direct << LZMA_NUM_ALIGN_BITS).to(u32)
+                            let align = frd_align_bits(&frd, st.pos_align)
+                            dist_val += align.to(u32)
+                        }
+                        rep0 = dist_val
+                    }
+
+                    if $unlikely(rep0 == 0xffffffff) {
+                        if isset(expected_out) {
+                            if op - chunk_start != expected_out {
+                                st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                                out.truncate(op); throw .invalid_input
+                            }
+                        }
+                        eopm = true
+                        break
+                    }
+                }
+
+                let dist = rep0.to(uint) + 1
+                if $unlikely(dist > total_dict_pos || dist > max_dict) {
+                    st.state = state; st.rep0 = rep0; st.rep1 = rep1; st.rep2 = rep2; st.rep3 = rep3
+                    out.truncate(op); throw .invalid_input
+                }
+                lzma_copy_match_fast(dst, op, dist, match_len)
+                op += match_len
+            }
+        }
+        if eopm : break
+    }
+
+    st.state = state
+    st.rep0 = rep0
+    st.rep1 = rep1
+    st.rep2 = rep2
+    st.rep3 = rep3
+    rd.pos = frd.ip
+    rd.range = frd.range
+    rd.code = frd.code
+
+    while !eopm {
         let produced = op - chunk_start
         if isset(expected_out) {
             if produced >= expected_out : break
@@ -681,8 +870,15 @@ fn get_lzma_dec_scratch(min_cap: uint) ByteBuffer {
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
     let limit = max_size == 0 ? uint.$max : max_size
     let init = data.length * 4 + 64
-    if max_size > 0 && init > max_size : init = max_size
-    if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
+    if data.length >= 13 {
+        let raw_uncomp = read_u64_le(data, 5)
+        if raw_uncomp != u64.$max {
+            if raw_uncomp > limit.to(u64) : throw .too_large
+            init = raw_uncomp.to(uint) + 32
+        }
+    }
+    if max_size > 0 && init > max_size + 32 : init = max_size + 32
+    if init > 16 * 1024 * 1024 && (data.length < 13 || read_u64_le(data, 5) == u64.$max) : init = 16 * 1024 * 1024
     let scratch = get_lzma_dec_scratch(init)
     scratch.clear()
     decompress_alone_buf(data, scratch, limit) !>
