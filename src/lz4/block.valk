@@ -9,10 +9,16 @@ value LZ4_HASH_BITS (12)
 value LZ4_HASH_SIZE (4096)
 
 // liblz4 64-bit 5-byte hash (when at least 8 bytes remain at `off`).
+// Multiplying by `889523592379 << 24` avoids a separate shift on `v`.
 fn lz4_hash_at(data: local &[u8], off: uint) uint $inline {
     let w = $bitcast[u32x2]($load[u8x8](data, off))
     let v = $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
-    return (((v << 24) * 889523592379.to(u64)) >> (64 - LZ4_HASH_BITS)).to(uint) & 0xfff
+    return ((v * 0xcf1bbcdcbb000000.to(u64)) >> (64 - LZ4_HASH_BITS)).to(uint) & 0xfff
+}
+
+// Fast 1-instruction 16-bit LE load when at least 8 bytes remain at `off`.
+fn read_u16_fast(data: local &[u8], off: uint) uint $inline {
+    return $extract($bitcast[u16x4]($load[u8x8](data, off)), 0).to(uint)
 }
 
 // Fast 1-instruction 32-bit LE load when at least 8 bytes remain at `off`.
@@ -179,6 +185,8 @@ fn write_ext_in(dst: local mut &[u8], op: uint, len: uint) uint !Error $inline {
     let table: [u32 x 4096] = { 0... }
     let mflimit = len - LZ4_MF_LIMIT // guarantees ip + 8 <= len for every ip <= mflimit!
     let match_limit = len - LZ4_LAST_LITERALS
+    let dst_fast_limit = dst_len >= 24 ? dst_len - 24 : 0
+    let src_fast_limit = len >= 16 ? len - 16 : 0
     let ip: uint = 1
     let anchor: uint = 0
 
@@ -241,18 +249,22 @@ fn write_ext_in(dst: local mut &[u8], op: uint, len: uint) uint !Error $inline {
             let match_len = lz4_match_len(data, ref_pos, ip, match_limit)
 
             let ml_code = match_len - LZ4_MIN_MATCH
-            let tok_lit: uint = lit_len >= 15 ? 15 : lit_len
-            let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
 
-            if $likely(lit_len < 15 && ml_code < 15 && op <= dst_len && dst_len - op >= 20 && anchor <= len && len - anchor >= 16) {
-                dst[op] = ((lit_len << 4) | ml_code).to(u8)
+            if $likely(lit_len < 15 && op <= dst_fast_limit && anchor <= src_fast_limit) {
+                let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
+                dst[op] = ((lit_len << 4) | tok_ml).to(u8)
                 op += 1
                 $store(dst, op, $load[u8x16](data, anchor))
                 op += lit_len
                 dst[op] = (offset & 0xff).to(u8)
                 dst[op + 1] = ((offset >> 8) & 0xff).to(u8)
                 op += 2
+                if $unlikely(ml_code >= 15) {
+                    op = write_ext_in(dst, op, ml_code - 15) !>
+                }
             } else {
+                let tok_lit: uint = lit_len >= 15 ? 15 : lit_len
+                let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
                 if $unlikely(op >= dst_len) : throw .too_large
                 dst[op] = ((tok_lit << 4) | tok_ml).to(u8)
                 op += 1
@@ -353,20 +365,26 @@ fn decompress_block_slice_with_dict(
                 ip += lit_len
                 op += lit_len
             } else {
-                while true {
-                    if $unlikely(ip >= len) : throw .truncated
-                    let b = data[ip].to(uint)
-                    ip += 1
-                    if $unlikely(lit_len > uint.$max - b) : throw .invalid_input
-                    lit_len += b
-                    if b != 255 : break
+                let b0 = data[ip].to(uint)
+                ip += 1
+                lit_len += b0
+                if $unlikely(b0 == 255) {
+                    while true {
+                        if $unlikely(ip >= len) : throw .truncated
+                        let b = data[ip].to(uint)
+                        ip += 1
+                        if $unlikely(lit_len > uint.$max - b) : throw .invalid_input
+                        lit_len += b
+                        if b != 255 : break
+                    }
                 }
                 if $unlikely(lit_len > len - ip) : throw .truncated
                 if $unlikely(lit_len > dst_len - op) : throw .too_large
                 if $likely(ip <= fast_iend && lit_len <= fast_iend - ip && op <= fast_oend && lit_len <= fast_oend - op) {
                     let k: uint = 0
                     while k < lit_len {
-                        $store(dst, op + k, $load[u8x32](data, ip + k))
+                        $store(dst, op + k, $load[u8x16](data, ip + k))
+                        $store(dst, op + k + 16, $load[u8x16](data, ip + k + 16))
                         k += 32
                     }
                     ip += lit_len
@@ -381,10 +399,10 @@ fn decompress_block_slice_with_dict(
             }
 
             // Step 2: Offset (proven in bounds: ip <= fast_iend + 15 = len - 17)
-            let offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+            let offset = read_u16_fast(data, ip)
             ip += 2
 
-            // Step 3: Hot short-match path (ml 4..18, offset >= 16)
+            // Step 3: Hot short-match path (ml 4..18)
             if $likely(ml_code < 15) {
                 if $likely(offset >= 16) {
                     if $unlikely(offset > op - dict_start) : throw .invalid_input
@@ -392,6 +410,18 @@ fn decompress_block_slice_with_dict(
                     $store(dst, op, $load[u8x16](dst, mstart))
                     if $unlikely(ml_code >= 13) {
                         $store(dst, op + 16, $load[u8x8](dst, mstart + 16))
+                    }
+                    op += ml_code + LZ4_MIN_MATCH
+                    continue
+                }
+                if $likely(offset >= 8) {
+                    if $unlikely(offset > op - dict_start) : throw .invalid_input
+                    let mstart = op - offset
+                    $store(dst, op, $load[u8x8](dst, mstart))
+                    $store(dst, op + 8, $load[u8x8](dst, mstart + 8))
+                    if $unlikely(ml_code >= 13) {
+                        dst[op + 16] = dst[mstart + 16]
+                        dst[op + 17] = dst[mstart + 17]
                     }
                     op += ml_code + LZ4_MIN_MATCH
                     continue
@@ -423,26 +453,15 @@ fn decompress_block_slice_with_dict(
             if $unlikely(match_len > dst_len - op) : throw .too_large
 
             if $likely(op <= fast_oend && match_len <= fast_oend - op) {
-                if $likely(offset >= 32) {
-                    $store(dst, op, $load[u8x32](dst, mstart))
-                    if match_len > 32 {
-                        let k: uint = 32
-                        while k < match_len {
-                            $store(dst, op + k, $load[u8x32](dst, mstart + k))
-                            k += 32
-                        }
-                    }
-                    op += match_len
-                    continue
-                }
-                if offset >= 16 {
+                if $likely(offset >= 16) {
                     $store(dst, op, $load[u8x16](dst, mstart))
                     $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
                     if match_len > 32 {
                         let k: uint = 32
                         while k < match_len {
                             $store(dst, op + k, $load[u8x16](dst, mstart + k))
-                            k += 16
+                            $store(dst, op + k + 16, $load[u8x16](dst, mstart + k + 16))
+                            k += 32
                         }
                     }
                     op += match_len
@@ -593,7 +612,7 @@ fn decompress_block_buf(data: local &[u8], out: ByteBuffer, dict_start: uint, li
                 ip += lit_len
                 op += lit_len
 
-                let offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
+                let offset = read_u16_fast(data, ip)
                 ip += 2
 
                 if $likely(ml_code < 15) {
@@ -603,6 +622,18 @@ fn decompress_block_buf(data: local &[u8], out: ByteBuffer, dict_start: uint, li
                         $store(dst, op, $load[u8x16](dst, mstart))
                         if $unlikely(ml_code >= 13) {
                             $store(dst, op + 16, $load[u8x8](dst, mstart + 16))
+                        }
+                        op += ml_code + LZ4_MIN_MATCH
+                        continue
+                    }
+                    if $likely(offset >= 8) {
+                        if $unlikely(offset > op - dict_start) { out.truncate(op); throw .invalid_input }
+                        let mstart = op - offset
+                        $store(dst, op, $load[u8x8](dst, mstart))
+                        $store(dst, op + 8, $load[u8x8](dst, mstart + 8))
+                        if $unlikely(ml_code >= 13) {
+                            dst[op + 16] = dst[mstart + 16]
+                            dst[op + 17] = dst[mstart + 17]
                         }
                         op += ml_code + LZ4_MIN_MATCH
                         continue

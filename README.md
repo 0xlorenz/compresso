@@ -68,7 +68,7 @@ In-memory round-trip on 2.0 MiB of Valk source + docs compiled with **Valk 0.12.
 
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
-| `lz4` | 30.2% | 904 MB/s | 6,464 MB/s | `liblz4` (C) | 29.4% | 934 MB/s | 7,052 MB/s |
+| `lz4` | 30.2% | 916 MB/s | 6,577 MB/s | `liblz4` (C) | 29.4% | 934 MB/s | 7,096 MB/s |
 | `snappy` | 31.6% | 853 MB/s | 1,730 MB/s | `libsnappy` (C++) | 31.5% | 878 MB/s | 2,018 MB/s |
 | `lzo` | **29.3%** | 761 MB/s | **1,867 MB/s** | `liblzo2` (C) | 32.7% | 859 MB/s | 940 MB/s |
 | `lzw` | 39.4% | **165 MB/s** | **261 MB/s** | Go `compress/lzw` | 39.4% | 138 MB/s | 219 MB/s |
