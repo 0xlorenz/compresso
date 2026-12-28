@@ -955,6 +955,262 @@ fn compress_block_buf(data: local &[u8], out: ByteBuffer) {
     out.truncate(before + n)
 }
 
+// Prefix-dictionary LZ4 block encoder: `buf[0 .. start]` is the dictionary prefix (up to 64 KiB)
+// and `buf[start .. buf.length]` is the input block to compress into `dst`.
+fn compress_block_prefix_in(buf: local &[u8], start: uint, dst: local mut &[u8]) uint !Error {
+    if start >= buf.length : return 0
+    let block_len = buf.length - start
+    if start == 0 : return compress_block_in(buf, dst) !>
+
+    let dst_len = dst.length
+    let op: uint = 0
+
+    if block_len < LZ4_MF_LIMIT + 1 {
+        if op >= dst_len : throw .too_large
+        dst[op] = (block_len >= 15 ? 15 : block_len).to(u8) << 4
+        op += 1
+        if block_len >= 15 {
+            op = write_ext_in(dst, op, block_len - 15) !>
+        }
+        if block_len > dst_len - op : throw .too_large
+        mem.copy(buf.view(start, block_len), dst.view(op, block_len))
+        return op + block_len
+    }
+
+    let len = buf.length
+    let table: [u32 x 4096] = { 0... }
+    let dict_begin = start > LZ4_MAX_DISTANCE ? start - LZ4_MAX_DISTANCE : 0
+    let seed_end = start >= 4 ? start - 3 : 0
+    let si = dict_begin
+    while si < seed_end && si + 8 <= len {
+        table[lz4_hash_at(buf, si)] = (si + 1).to(u32)
+        si += 1
+    }
+
+    let mflimit = len - LZ4_MF_LIMIT
+    let match_limit = len - LZ4_LAST_LITERALS
+    let dst_fast_limit = dst_len >= 24 ? dst_len - 24 : 0
+    let src_fast_limit = len >= 16 ? len - 16 : 0
+    let ip = start
+    let anchor = start
+
+    let forward_v = read_u64_fast(buf, ip)
+    let forward_h = lz4_hash5(forward_v)
+
+    while ip <= mflimit {
+        let search_match_nb: uint = 1 << 6
+        let ref_pos: uint = 0
+        let found = false
+
+        let next_ip = ip
+        while next_ip <= mflimit {
+            let h = forward_h & LZ4_HASH_MASK
+            let cur_v = forward_v.to(u32)
+            let step = search_match_nb >> 6
+            search_match_nb += 1
+            ip = next_ip
+            next_ip = ip + step
+            if $unlikely(next_ip > mflimit) {
+                let prev = table[h].to(uint)
+                table[h] = (ip + 1).to(u32)
+                if prev > 0 {
+                    let cand = prev - 1
+                    if cand < ip && ip - cand <= LZ4_MAX_DISTANCE && read_u32_fast(buf, cand) == cur_v {
+                        ref_pos = cand
+                        found = true
+                    }
+                }
+                break
+            }
+            forward_v = read_u64_fast(buf, next_ip)
+            forward_h = lz4_hash5(forward_v)
+            let prev = table[h].to(uint)
+            table[h] = (ip + 1).to(u32)
+            if prev > 0 {
+                let cand = prev - 1
+                if $likely(cand < ip && ip - cand <= LZ4_MAX_DISTANCE) && read_u32_fast(buf, cand) == cur_v {
+                    ref_pos = cand
+                    found = true
+                    break
+                }
+            }
+        }
+
+        if !found : break
+        if $unlikely(ip > mflimit || ref_pos >= ip) : break
+
+        while ip > anchor && ref_pos > dict_begin && buf[ip - 1] == buf[ref_pos - 1] {
+            ip -= 1
+            ref_pos -= 1
+        }
+
+        while true {
+            let lit_len = ip - anchor
+            let offset = ip - ref_pos
+            let match_len = lz4_match_len(buf, ref_pos, ip, match_limit)
+            let ml_code = match_len - LZ4_MIN_MATCH
+
+            if $likely(lit_len < 15 && op <= dst_fast_limit && anchor <= src_fast_limit) {
+                let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
+                dst[op] = ((lit_len << 4) | tok_ml).to(u8)
+                op += 1
+                $store(dst, op, $load[u8x16](buf, anchor))
+                op += lit_len
+                dst[op] = (offset & 0xff).to(u8)
+                dst[op + 1] = ((offset >> 8) & 0xff).to(u8)
+                op += 2
+                if $unlikely(ml_code >= 15) {
+                    op = write_ext_in(dst, op, ml_code - 15) !>
+                }
+            } else {
+                let tok_lit: uint = lit_len >= 15 ? 15 : lit_len
+                let tok_ml: uint = ml_code >= 15 ? 15 : ml_code
+                if $unlikely(op >= dst_len) : throw .too_large
+                dst[op] = ((tok_lit << 4) | tok_ml).to(u8)
+                op += 1
+                if $unlikely(lit_len >= 15) {
+                    op = write_ext_in(dst, op, lit_len - 15) !>
+                }
+                if lit_len > 0 {
+                    if $unlikely(op > dst_len || lit_len > dst_len - op) : throw .too_large
+                    copy_lit_fast(buf, anchor, dst, op, lit_len)
+                    op += lit_len
+                }
+                if $unlikely(op > dst_len || dst_len - op < 2) : throw .too_large
+                dst[op] = (offset & 0xff).to(u8)
+                dst[op + 1] = ((offset >> 8) & 0xff).to(u8)
+                op += 2
+                if $unlikely(ml_code >= 15) {
+                    op = write_ext_in(dst, op, ml_code - 15) !>
+                }
+            }
+
+            ip += match_len
+            anchor = ip
+
+            if $unlikely(ip < 2 || ip > mflimit) : break
+
+            table[lz4_hash_at(buf, ip - 2)] = (ip - 1).to(u32)
+
+            let v2 = read_u64_fast(buf, ip)
+            let h2 = lz4_hash5(v2)
+            let prev2 = table[h2].to(uint)
+            table[h2] = (ip + 1).to(u32)
+            if prev2 > 0 {
+                let cand2 = prev2 - 1
+                if cand2 < ip && ip - cand2 <= LZ4_MAX_DISTANCE && read_u32_fast(buf, cand2) == v2.to(u32) {
+                    ref_pos = cand2
+                    continue
+                }
+            }
+
+            ip += 1
+            if ip <= mflimit {
+                forward_v = read_u64_fast(buf, ip)
+                forward_h = lz4_hash5(forward_v)
+            }
+            break
+        }
+    }
+
+    let last_lit = len - anchor
+    let last_tok: uint = last_lit >= 15 ? 15 : last_lit
+    if op >= dst_len : throw .too_large
+    dst[op] = (last_tok << 4).to(u8)
+    op += 1
+    if last_lit >= 15 {
+        op = write_ext_in(dst, op, last_lit - 15) !>
+    }
+    if last_lit > 0 {
+        if last_lit > dst_len - op : throw .too_large
+        mem.copy(buf.view(anchor, last_lit), dst.view(op, last_lit))
+        op += last_lit
+    }
+    return op
+}
+
+global thread_lz4_dict_scratch: ?ByteBuffer (null)
+
+fn get_lz4_dict_scratch(min_cap: uint) ByteBuffer {
+    let buf = thread_lz4_dict_scratch
+    if isset(buf) {
+        if buf.size < min_cap : buf.ensure_capacity(min_cap)
+        return buf
+    }
+    let made = ByteBuffer.new(min_cap)
+    thread_lz4_dict_scratch = made
+    return made
+}
+
+fn compress_block_prefix_buf(buf: local &[u8], start: uint, out: ByteBuffer) {
+    if start >= buf.length : return
+    let block_len = buf.length - start
+    let bound = max_compressed_size(block_len)
+    let before = out.length
+    out.resize(before + bound)
+    let n = compress_block_prefix_in(buf, start, out.view(before, bound)) ! panic("LZ4 compressBound exceeded")
+    out.truncate(before + n)
+}
+
+/// Compresses `data` into a raw LZ4 block inside `dst` using up to the last 64 KiB of `dict`
+/// as a preset dictionary, returning the number of compressed bytes written.
++ fn compress_block_with_dict_in(data: local &[u8], dict: local &[u8], dst: local mut &[u8]) uint !Error {
+    if dict.length == 0 : return compress_block_in(data, dst) !>
+    if data.length == 0 : return 0
+    let dlen = dict.length > 65536 ? 65536 : dict.length
+    let dstart = dict.length - dlen
+    let buf = get_lz4_dict_scratch(dlen + data.length)
+    buf.clear()
+    buf.write(dict.view(dstart, dlen))
+    buf.write(data)
+    return compress_block_prefix_in(buf, dlen, dst) !>
+}
+
+/// Compresses `data` into a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn compress_block_with_dict(data: local &[u8], dict: local &[u8]) String {
+    if data.length == 0 : return ""
+    let bound = max_compressed_size(data.length)
+    let scratch = get_lz4_scratch(bound)
+    scratch.resize(bound)
+    let n = compress_block_with_dict_in(data, dict, scratch.view(0, bound)) ! panic("LZ4 compressBound exceeded")
+    return scratch.range(0, n)
+}
+
+/// Decompresses a raw LZ4 block into `dst` using up to the last 64 KiB of `dict` as a preset dictionary,
+/// returning the number of decompressed bytes written.
++ fn decompress_block_with_dict_in(data: local &[u8], dict: local &[u8], dst: local mut &[u8]) uint !Error {
+    if dict.length == 0 : return decompress_block_in(data, dst) !>
+    if data.length == 0 : return 0
+    let dlen = dict.length > 65536 ? 65536 : dict.length
+    let dstart = dict.length - dlen
+    let buf = get_lz4_dict_scratch(dlen + dst.length + 64)
+    buf.clear()
+    buf.write(dict.view(dstart, dlen))
+    decompress_block_buf(data, buf, 0, dlen + dst.length) !>
+    let out_len = buf.length - dlen
+    if out_len > dst.length : throw .too_large
+    mem.copy(buf.view(dlen, out_len), dst.view(0, out_len))
+    return out_len
+}
+
+/// Decompresses a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress_block_with_dict(data: local &[u8], dict: local &[u8], max_size: uint (0)) String !Error {
+    if dict.length == 0 : return decompress_block(data, max_size) !>
+    if data.length == 0 : return ""
+    let limit = max_size == 0 ? uint.$max : max_size
+    let dlen = dict.length > 65536 ? 65536 : dict.length
+    let dstart = dict.length - dlen
+    let cap = limit > uint.$max - dlen ? uint.$max : dlen + limit
+    let buf = get_lz4_dict_scratch(dlen + data.length * 3 + 64)
+    buf.clear()
+    buf.write(dict.view(dstart, dlen))
+    decompress_block_buf(data, buf, 0, cap) !>
+    let out_len = buf.length - dlen
+    return buf.range(dlen, out_len)
+}
+
 /// Compresses `data` into a raw LZ4 block (without a frame header or checksum).
 + fn compress_block(data: local &[u8]) String {
     if data.length == 0 : return ""

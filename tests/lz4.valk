@@ -151,3 +151,68 @@ test "lz4: error handling" {
     }
     assert(ok_limit)
 }
+
+test "lz4: preset dictionaries (raw block & frame) and true dependent blocks" {
+    let dict = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n"
+        + "{\"status\":\"ok\",\"service\":\"compresso\",\"version\":\"0.1.2\"}\n"
+    let msg = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{\"status\":\"ok\",\"service\":\"compresso\",\"item\":42}\n"
+
+    // Raw block with preset dictionary (both allocating and _in)
+    let raw_plain = lz4.compress_block(msg)
+    let raw_dict = lz4.compress_block_with_dict(msg, dict)
+    assert(raw_dict.bytes < raw_plain.bytes)
+    assert((lz4.decompress_block_with_dict(raw_dict, dict) !!) == msg)
+
+    let cbuf: [u8 x 256] = { 0... }
+    let dbuf: [u8 x 256] = { 0... }
+    let cn = lz4.compress_block_with_dict_in(msg, dict, cbuf) !!
+    let cview: local &[u8] = cbuf
+    let dn = lz4.decompress_block_with_dict_in(cview.view(0, cn), dict, dbuf) !!
+    let dview: local &[u8] = dbuf
+    assert(dn == msg.bytes)
+    assert(dview.view(0, dn).to_string() == msg)
+
+    // Frame with DictID + preset dictionary (both independent and dependent)
+    let opts_dep = lz4.FrameOptions {
+        block_max_size: lz4.BlockMaxSize.kb64
+        block_independent: false
+        block_checksum: true
+        content_checksum: true
+        content_size: true
+        dict_id: 0x12345678
+    }
+    let f_dep = lz4.compress_with_dict(msg, dict, opts_dep)
+    assert((lz4.decompress_with_dict(f_dep, dict) !!) == msg)
+
+    // Missing dictionary with non-zero DictID throws .unsupported
+    let missing_dict = false
+    lz4.decompress(f_dep) ! {
+        if E == .unsupported : missing_dict = true
+    }
+    assert(missing_dict)
+
+    // Dependent multi-block frame references across 64 KiB boundary (offset 65,000 <= 65,535 max LZ4 distance)
+    let big = ByteBuffer.new(131072)
+    let seed: u32 = 0x9e3779b9
+    each 0 .. 65536 as _ {
+        seed = seed * 1664525 + 1013904223
+        big.write_byte(((seed >> 24) & 0xff).to(u8))
+    }
+    // Second 64 KiB block repeats bytes [536 .. 65536] of block 1 (offset 65,000)
+    let cross_ref = big.range(536, 65000)
+    big.write(cross_ref)
+    big.write(big.range(536, 536))
+    let payload = big.into_string()
+
+    let indep_frame = lz4.compress(payload, lz4.FrameOptions {
+        block_max_size: lz4.BlockMaxSize.kb64
+        block_independent: true
+    })
+    let dep_frame = lz4.compress(payload, lz4.FrameOptions {
+        block_max_size: lz4.BlockMaxSize.kb64
+        block_independent: false
+    })
+    assert(dep_frame.bytes < indep_frame.bytes)
+    assert((lz4.decompress(dep_frame) !!) == payload)
+    assert((lz4.decompress(indep_frame) !!) == payload)
+}

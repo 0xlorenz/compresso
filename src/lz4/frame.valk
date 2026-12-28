@@ -49,6 +49,8 @@ fn block_max_bd_code(b: BlockMaxSize) u8 {
     + content_checksum: bool (true)
     /// Write the uncompressed content size in the frame header when known (default `true`).
     + content_size: bool (true)
+    /// Optional 32-bit dictionary identifier written into the frame header (`FLG` bit 0).
+    + dict_id: ?u32 (null)
 }
 
 fn write_u32_le(out: ByteBuffer, v: u32) $inline {
@@ -77,6 +79,8 @@ fn write_frame_header(out: ByteBuffer, opts: FrameOptions, known_size: ?u64) {
     if opts.block_checksum : flg = flg | 0x10
     if opts.content_size && isset(known_size) : flg = flg | 0x08
     if opts.content_checksum : flg = flg | 0x04
+    let did = opts.dict_id
+    if isset(did) : flg = flg | 0x01
 
     hdr[4] = flg
     hdr[5] = block_max_bd_code(opts.block_max_size)
@@ -92,6 +96,14 @@ fn write_frame_header(out: ByteBuffer, opts: FrameOptions, known_size: ?u64) {
         }
     }
 
+    if isset(did) {
+        hdr[pos] = (did & 0xff).to(u8)
+        hdr[pos + 1] = ((did >> 8) & 0xff).to(u8)
+        hdr[pos + 2] = ((did >> 16) & 0xff).to(u8)
+        hdr[pos + 3] = ((did >> 24) & 0xff).to(u8)
+        pos += 4
+    }
+
     let hdr_s: local &[u8] = hdr
     let hc = (xxh32(hdr_s.view(4, pos - 4), 0) >> 8) & 0xff
     hdr[pos] = hc.to(u8)
@@ -100,32 +112,72 @@ fn write_frame_header(out: ByteBuffer, opts: FrameOptions, known_size: ?u64) {
     out.write(hdr_out.view(0, pos))
 }
 
-fn write_frame_block(raw: local &[u8], out: ByteBuffer, block_checksum: bool, tmp: ByteBuffer) {
-    if raw.length == 0 : return
+fn write_frame_block_with_prefix(buf: local &[u8], start: uint, out: ByteBuffer, block_checksum: bool, tmp: ByteBuffer) {
+    if start >= buf.length : return
+    let raw_len = buf.length - start
+    let raw = buf.view(start, raw_len)
     tmp.clear()
-    compress_block_buf(raw, tmp)
+    if start == 0 {
+        compress_block_buf(raw, tmp)
+    } else {
+        compress_block_prefix_buf(buf, start, tmp)
+    }
 
-    if tmp.length < raw.length {
+    if tmp.length < raw_len {
         write_u32_le(out, tmp.length.to(u32))
         out.write(tmp)
         if block_checksum : write_u32_le(out, xxh32(tmp, 0))
     } else {
-        write_u32_le(out, raw.length.to(u32) | 0x80000000)
+        write_u32_le(out, raw_len.to(u32) | 0x80000000)
         out.write(raw)
         if block_checksum : write_u32_le(out, xxh32(raw, 0))
     }
 }
 
-fn compress_frame_buf(data: local &[u8], out: ByteBuffer, opts: FrameOptions) {
+fn write_frame_block(raw: local &[u8], out: ByteBuffer, block_checksum: bool, tmp: ByteBuffer) {
+    write_frame_block_with_prefix(raw, 0, out, block_checksum, tmp)
+}
+
+fn compress_frame_buf(data: local &[u8], dict: local &[u8], out: ByteBuffer, opts: FrameOptions) {
     write_frame_header(out, opts, data.length.to(u64))
 
     let block_max = block_max_bytes(opts.block_max_size)
     let tmp = ByteBuffer.new(block_max < data.length ? block_max : data.length + 64)
+    let dlen = dict.length > 65536 ? 65536 : dict.length
+    let dstart = dict.length - dlen
     let off: uint = 0
+
     while off < data.length {
         let take = data.length - off
         if take > block_max : take = block_max
-        write_frame_block(data.view(off, take), out, opts.block_checksum, tmp)
+
+        if opts.block_independent {
+            if dlen == 0 {
+                write_frame_block_with_prefix(data.view(off, take), 0, out, opts.block_checksum, tmp)
+            } else {
+                let pbuf = get_lz4_dict_scratch(dlen + take)
+                pbuf.clear()
+                pbuf.write(dict.view(dstart, dlen))
+                pbuf.write(data.view(off, take))
+                write_frame_block_with_prefix(pbuf, dlen, out, opts.block_checksum, tmp)
+            }
+        } else {
+            // Dependent block: seed with up to 64 KiB of [dict || previous data]
+            if off >= 65536 {
+                let hist_start = off - 65536
+                write_frame_block_with_prefix(data.view(hist_start, 65536 + take), 65536, out, opts.block_checksum, tmp)
+            } else if dlen == 0 {
+                write_frame_block_with_prefix(data.view(0, off + take), off, out, opts.block_checksum, tmp)
+            } else {
+                let need_dict = 65536 - off
+                let use_dict = dlen < need_dict ? dlen : need_dict
+                let pbuf = get_lz4_dict_scratch(use_dict + off + take)
+                pbuf.clear()
+                pbuf.write(dict.view(dict.length - use_dict, use_dict))
+                pbuf.write(data.view(0, off + take))
+                write_frame_block_with_prefix(pbuf, use_dict + off, out, opts.block_checksum, tmp)
+            }
+        }
         off += take
     }
 
@@ -150,10 +202,12 @@ fn xxh32_bytebuffer(out: ByteBuffer, start: uint, len: uint) u32 $inline {
     return xxh32(out.view(start, len), 0)
 }
 
-fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
+fn decompress_frames_buf(data: local &[u8], dict: local &[u8], out: ByteBuffer, limit: uint) !Error {
     let len = data.length
     if len < 4 : throw .truncated
 
+    let dlen = dict.length > 65536 ? 65536 : dict.length
+    let dstart = dict.length - dlen
     let ip: uint = 0
     while ip < len {
         if len - ip < 4 : throw .truncated
@@ -195,10 +249,11 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
             expected_size = read_u64_le(data, ip)
             ip += 8
         }
+        let dict_id: u32 = 0
         if has_dict_id {
             if len - ip < 4 : throw .truncated
+            dict_id = read_u32_le(data, ip)
             ip += 4
-            throw .unsupported
         }
 
         let desc_len = ip - desc_start
@@ -207,6 +262,9 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         ip += 1
         let expected_hc = (xxh32(data.view(desc_start, desc_len), 0) >> 8) & 0xff
         if hc != expected_hc : throw .checksum
+
+        // A non-zero DictID requires a dictionary from the caller
+        if has_dict_id && dict_id != 0 && dlen == 0 : throw .unsupported
 
         let frame_out_start = out.length
         if isset(expected_size) {
@@ -242,6 +300,21 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
             if uncompressed {
                 if bsize > limit - out.length : throw .too_large
                 out.write(block_view)
+            } else if dlen > 0 && (block_indep || (block_out_start - frame_out_start) < 65536) {
+                // Seed block decoder with dictionary (and any < 64 KiB preceding decoded output for dependent blocks)
+                let rem_limit = limit - out.length
+                let max_out = block_max < rem_limit ? block_max : rem_limit
+                let prev_len = block_indep ? 0 : (block_out_start - frame_out_start)
+                let need_dict = 65536 - prev_len
+                let use_dict = dlen < need_dict ? dlen : need_dict
+                let prefix_len = use_dict + prev_len
+                let dbuf = get_lz4_dict_scratch(prefix_len + max_out + 64)
+                dbuf.clear()
+                dbuf.write(dict.view(dict.length - use_dict, use_dict))
+                if prev_len > 0 : dbuf.write(out.view(frame_out_start, prev_len))
+                decompress_block_buf(block_view, dbuf, 0, prefix_len + max_out) !>
+                let produced_b = dbuf.length - prefix_len
+                out.write(dbuf.view(prefix_len, produced_b))
             } else {
                 let dict_start = block_indep ? block_out_start : (block_out_start > frame_out_start + 65536 ? block_out_start - 65536 : frame_out_start)
                 let block_limit = block_out_start + block_max
@@ -269,7 +342,7 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
 + fn compress(data: local &[u8], options: ?FrameOptions (null)) String {
     let opts = options ?? FrameOptions {}
     let out = ByteBuffer.new(data.length / 2 + 64)
-    compress_frame_buf(data, out, opts)
+    compress_frame_buf(data, "", out, opts)
     return out.into_string()
 }
 
@@ -279,12 +352,38 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
     match out {
         ByteBuffer as buf => {
             let before = buf.length
-            compress_frame_buf(data, buf, opts)
+            compress_frame_buf(data, "", buf, opts)
             return buf.length - before
         }
         default => {
             let tmp = ByteBuffer.new(data.length / 2 + 64)
-            compress_frame_buf(data, tmp, opts)
+            compress_frame_buf(data, "", tmp, opts)
+            io.write_all(out, tmp) !>
+            return tmp.length
+        }
+    }
+}
+
+/// Compresses `data` into an LZ4 frame using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn compress_with_dict(data: local &[u8], dict: local &[u8], options: ?FrameOptions (null)) String {
+    let opts = options ?? FrameOptions {}
+    let out = ByteBuffer.new(data.length / 2 + 64)
+    compress_frame_buf(data, dict, out, opts)
+    return out.into_string()
+}
+
+/// Compresses `data` into an LZ4 frame written to `out` using a preset dictionary.
++ fn compress_with_dict_into(data: local &[u8], dict: local &[u8], out: io.Writer, options: ?FrameOptions (null)) uint !io.IoError {
+    let opts = options ?? FrameOptions {}
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            compress_frame_buf(data, dict, buf, opts)
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(data.length / 2 + 64)
+            compress_frame_buf(data, dict, tmp, opts)
             io.write_all(out, tmp) !>
             return tmp.length
         }
@@ -295,31 +394,43 @@ fn decompress_frames_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
 ///
 /// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error {
+    return decompress_with_dict(data, "", max_size) !>
+}
+
+/// Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.
++ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+    return decompress_with_dict_into(data, "", out, max_size) !>
+}
+
+/// Decompresses one or more concatenated LZ4 frames using up to the last 64 KiB of `dict` as a preset dictionary.
+///
+/// `max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
++ fn decompress_with_dict(data: local &[u8], dict: local &[u8], max_size: uint (0)) String !Error {
     let limit = max_size == 0 ? uint.$max : max_size
     let init = data.length * 3 + 64
     if max_size > 0 && init > max_size : init = max_size
     if init > 16 * 1024 * 1024 : init = 16 * 1024 * 1024
     let scratch = get_lz4_scratch(init)
     scratch.clear()
-    decompress_frames_buf(data, scratch, limit) !>
+    decompress_frames_buf(data, dict, scratch, limit) !>
     let res = scratch.to_string()
     scratch.clear()
     return res
 }
 
-/// Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.
-+ fn decompress_into(data: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
+/// Decompresses LZ4 frame data into `out` using a preset dictionary and returns the decompressed bytes written.
++ fn decompress_with_dict_into(data: local &[u8], dict: local &[u8], out: io.Writer, max_size: uint (0)) uint !Error {
     let limit = max_size == 0 ? uint.$max : max_size
     match out {
         ByteBuffer as buf => {
             let before = buf.length
             let cap = limit > uint.$max - before ? uint.$max : before + limit
-            decompress_frames_buf(data, buf, cap) !>
+            decompress_frames_buf(data, dict, buf, cap) !>
             return buf.length - before
         }
         default => {
             let tmp = ByteBuffer.new(data.length * 3 + 64)
-            decompress_frames_buf(data, tmp, limit) !>
+            decompress_frames_buf(data, dict, tmp, limit) !>
             io.write_all(out, tmp) !>
             return tmp.length
         }

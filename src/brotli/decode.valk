@@ -163,14 +163,22 @@ fn br_copy_match_fast(dst: local mut &[u8], op: uint, offset: uint, copy_len: ui
     }
 }
 
-fn decode_wbits(br: local mut &BrBitReader) uint !Error {
-    if (br_read_bits(br, 1) !>) == 0 : return 16
+// Decodes WBITS (RFC 7932 standard 10..24 + Large Window Brotli 10..30).
+// Returns `(wbits, is_large_window)`.
+fn decode_wbits(br: local mut &BrBitReader) (uint, bool) !Error {
+    if (br_read_bits(br, 1) !>) == 0 : return (16, false)
     let n = br_read_bits(br, 3) !>
-    if n != 0 : return 17 + n
+    if n != 0 : return (17 + n, false)
     let m = br_read_bits(br, 3) !>
-    if m == 0 : return 17
-    if m == 1 : throw .unsupported
-    return 8 + m
+    if m == 0 : return (17, false)
+    if m == 1 {
+        // Large Window Brotli: 1 zero bit followed by 6-bit WBITS in [10..30]
+        if (br_read_bits(br, 1) !>) != 0 : throw .invalid_input
+        let lw = br_read_bits(br, 6) !>
+        if lw < 10 || lw > 30 : throw .invalid_input
+        return (lw, true)
+    }
+    return (8 + m, false)
 }
 
 fn decode_var_uint8(br: local mut &BrBitReader) uint !Error {
@@ -483,8 +491,9 @@ fn apply_dict_word_slice(dst: local mut &[u8], op: uint, word_len: uint, word_id
 
 fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error {
     let br = BrBitReader { data: data }
-    let wbits = decode_wbits(&br) !>
+    let wbits, large_window = decode_wbits(&br) !>
     let window_size: uint = (1.to(uint) << wbits) - 16
+    let max_dist_bits: uint = large_window ? 62 : 24
     let out_start = out.length
     let cap_limit = limit > uint.$max - out_start ? uint.$max : out_start + limit
 
@@ -558,7 +567,7 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
         let npostfix = br_read_bits(&br, 2) !>
         let ndirect = (br_read_bits(&br, 4) !>) << npostfix
         let postfix_mask: uint = (1.to(uint) << npostfix) - 1
-        let dist_alpha = 16 + ndirect + (48 << npostfix)
+        let dist_alpha = 16 + ndirect + (max_dist_bits << (npostfix + 1))
 
         let ctx_modes = Array[u8].new(nbltypes_l)
         each 0 .. nbltypes_l as _ {
@@ -710,6 +719,7 @@ fn decompress_brotli_buf(data: local &[u8], out: ByteBuffer, limit: uint) !Error
                 } else {
                     let adj = dcode - 16 - ndirect
                     let ndistbits = 1 + (adj >> (npostfix + 1))
+                    if $unlikely(ndistbits > 30) { out.truncate(op); throw .invalid_input }
                     let hcode = adj >> npostfix
                     let lcode = adj & postfix_mask
                     let offset = ((2 + (hcode & 1)) << ndistbits) - 4

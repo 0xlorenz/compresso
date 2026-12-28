@@ -220,8 +220,16 @@ Maximum uncompressed block size for LZ4 frames.
 + fn compress_block_in(data: local &[u8], dst: local mut &[u8]) uint !Error
 // Compresses `data` into a raw LZ4 block written to `out` and returns the bytes written.
 + fn compress_block_into(data: local &[u8], out: Writer) uint !io:IoError
+// Compresses `data` into a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn compress_block_with_dict(data: local &[u8], dict: local &[u8]) String
+// Compresses `data` into a raw LZ4 block inside `dst` using up to the last 64 KiB of `dict` as a preset dictionary, returning the number of compressed bytes written.
++ fn compress_block_with_dict_in(data: local &[u8], dict: local &[u8], dst: local mut &[u8]) uint !Error
 // Compresses `data` into the standard LZ4 frame format written to `out` and returns bytes written.
 + fn compress_into(data: local &[u8], out: Writer, options: ?FrameOptions (null)) uint !io:IoError
+// Compresses `data` into an LZ4 frame using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn compress_with_dict(data: local &[u8], dict: local &[u8], options: ?FrameOptions (null)) String
+// Compresses `data` into an LZ4 frame written to `out` using a preset dictionary.
++ fn compress_with_dict_into(data: local &[u8], dict: local &[u8], out: Writer, options: ?FrameOptions (null)) uint !io:IoError
 // Decompresses one or more concatenated LZ4 frames (`.lz4`), skipping skippable frames.
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error
 // Decompresses a raw LZ4 block.
@@ -230,8 +238,16 @@ Maximum uncompressed block size for LZ4 frames.
 + fn decompress_block_in(data: local &[u8], dst: local mut &[u8]) uint !Error
 // Decompresses a raw LZ4 block into `out` and returns the bytes written.
 + fn decompress_block_into(data: local &[u8], out: Writer, max_size: uint (0)) uint !Error
+// Decompresses a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn decompress_block_with_dict(data: local &[u8], dict: local &[u8], max_size: uint (0)) String !Error
+// Decompresses a raw LZ4 block into `dst` using up to the last 64 KiB of `dict` as a preset dictionary, returning the number of decompressed bytes written.
++ fn decompress_block_with_dict_in(data: local &[u8], dict: local &[u8], dst: local mut &[u8]) uint !Error
 // Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.
 + fn decompress_into(data: local &[u8], out: Writer, max_size: uint (0)) uint !Error
+// Decompresses one or more concatenated LZ4 frames using up to the last 64 KiB of `dict` as a preset dictionary.
++ fn decompress_with_dict(data: local &[u8], dict: local &[u8], max_size: uint (0)) String !Error
+// Decompresses LZ4 frame data into `out` using a preset dictionary and returns the decompressed bytes written.
++ fn decompress_with_dict_into(data: local &[u8], dict: local &[u8], out: Writer, max_size: uint (0)) uint !Error
 // Returns the worst-case LZ4 block size for an input of `input_size` bytes.
 + fn max_compressed_size(input_size: uint) uint
 // Computes the 32-bit xxHash (`XXH32`) of `data` with the given `seed` (default `0`).
@@ -257,9 +273,26 @@ Throws `.too_large` if `dst` is too small to hold the compressed block.
 
 Compresses `data` into a raw LZ4 block written to `out` and returns the bytes written.
 
+### compress_block_with_dict
+
+Compresses `data` into a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
+
+### compress_block_with_dict_in
+
+Compresses `data` into a raw LZ4 block inside `dst` using up to the last 64 KiB of `dict`
+as a preset dictionary, returning the number of compressed bytes written.
+
 ### compress_into
 
 Compresses `data` into the standard LZ4 frame format written to `out` and returns bytes written.
+
+### compress_with_dict
+
+Compresses `data` into an LZ4 frame using up to the last 64 KiB of `dict` as a preset dictionary.
+
+### compress_with_dict_into
+
+Compresses `data` into an LZ4 frame written to `out` using a preset dictionary.
 
 ### decompress
 
@@ -283,9 +316,30 @@ Throws `.too_large` if the decompressed output exceeds `dst.length`.
 
 Decompresses a raw LZ4 block into `out` and returns the bytes written.
 
+### decompress_block_with_dict
+
+Decompresses a raw LZ4 block using up to the last 64 KiB of `dict` as a preset dictionary.
+
+`max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
+
+### decompress_block_with_dict_in
+
+Decompresses a raw LZ4 block into `dst` using up to the last 64 KiB of `dict` as a preset dictionary,
+returning the number of decompressed bytes written.
+
 ### decompress_into
 
 Decompresses LZ4 frame data into `out` and returns the number of decompressed bytes written.
+
+### decompress_with_dict
+
+Decompresses one or more concatenated LZ4 frames using up to the last 64 KiB of `dict` as a preset dictionary.
+
+`max_size` limits the output in bytes (`0` means unlimited); set it for untrusted input.
+
+### decompress_with_dict_into
+
+Decompresses LZ4 frame data into `out` using a preset dictionary and returns the decompressed bytes written.
 
 ### max_compressed_size
 
@@ -395,6 +449,8 @@ Error returned when LZ4 compression or decompression fails.
     + content_checksum: bool
     // Write the uncompressed content size in the frame header when known (default `true`).
     + content_size: bool
+    // Optional 32-bit dictionary identifier written into the frame header (`FLG` bit 0).
+    + dict_id: ?u32
 }
 ```
 
@@ -421,6 +477,10 @@ Include a 4-byte xxHash32 content checksum after the end mark (default `true`).
 #### content_size
 
 Write the uncompressed content size in the frame header when known (default `true`).
+
+#### dict_id
+
+Optional 32-bit dictionary identifier written into the frame header (`FLG` bit 0).
 
 ```js
 // Streaming 32-bit xxHash (`XXH32`) state.
