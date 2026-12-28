@@ -64,7 +64,7 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 
 ## Benchmarks
 
-2 MiB source/docs corpus, pre-allocated buffers, Valk 0.12.3 (`--release`) on Ryzen 5 7600X (`python3 bench/bench.py`).
+2 MiB of source/docs text on a Ryzen 5 7600X (`python3 bench/bench.py`).
 
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
