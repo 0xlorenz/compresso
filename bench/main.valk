@@ -18,34 +18,79 @@ fn report(name: String, raw_len: uint, comp_len: uint, enc_ns: u64, dec_ns: u64,
     println("%{name}|%{comp_len}|%{ratio}|%{enc_mbs}|%{dec_mbs}")
 }
 
-fn bench_algo(
+fn bench_in(
     name: String,
     data: local &[u8],
+    max_comp: uint,
     iters: uint,
-    enc: local fn(local &[u8])(String),
-    dec: local fn(local &[u8])(String)
+    enc: local fn(local &[u8], local mut &[u8])(uint),
+    dec: local fn(local &[u8], local mut &[u8])(uint)
 ) {
+    let cbuf = ByteBuffer.new(max_comp)
+    cbuf.resize(max_comp)
+    let dbuf = ByteBuffer.new(data.length)
+    dbuf.resize(data.length)
+    let cview = cbuf.view(0, max_comp)
+    let dview = dbuf.view(0, data.length)
+
     // Warmup + verify round-trip
-    let c0 = enc(data)
-    let d0 = dec(c0)
-    assert(d0.bytes == data.length)
+    let c0 = enc(data, cview)
+    let d0 = dec(cbuf.view(0, c0), dview)
+    assert(d0 == data.length)
 
     let t0 = time.mono_ns()
-    let comp = ""
+    let clen: uint = 0
     each 0 .. iters as _ {
-        comp = enc(data)
+        clen = enc(data, cview)
     }
     let t1 = time.mono_ns()
 
+    let comp_slice = cbuf.view(0, clen)
     let t2 = time.mono_ns()
-    let out = ""
     each 0 .. iters as _ {
-        out = dec(comp)
+        let dl = dec(comp_slice, dview)
+        assert(dl == data.length)
     }
     let t3 = time.mono_ns()
-    assert(out.bytes == data.length)
 
-    report(name, data.length, comp.bytes, t1 - t0, t3 - t2, iters)
+    report(name, data.length, clen, t1 - t0, t3 - t2, iters)
+}
+
+fn bench_into(
+    name: String,
+    data: local &[u8],
+    iters: uint,
+    enc: local fn(local &[u8], ByteBuffer)(uint),
+    dec: local fn(local &[u8], ByteBuffer)(uint)
+) {
+    let cbuf = ByteBuffer.new(data.length + 65536)
+    let dbuf = ByteBuffer.new(data.length + 65536)
+
+    // Warmup + verify round-trip
+    cbuf.clear()
+    let c0 = enc(data, cbuf)
+    dbuf.clear()
+    let d0 = dec(cbuf.view(0, c0), dbuf)
+    assert(d0 == data.length)
+
+    let t0 = time.mono_ns()
+    let clen: uint = 0
+    each 0 .. iters as _ {
+        cbuf.clear()
+        clen = enc(data, cbuf)
+    }
+    let t1 = time.mono_ns()
+
+    let comp_slice = cbuf.view(0, clen)
+    let t2 = time.mono_ns()
+    each 0 .. iters as _ {
+        dbuf.clear()
+        let dl = dec(comp_slice, dbuf)
+        assert(dl == data.length)
+    }
+    let t3 = time.mono_ns()
+
+    report(name, data.length, clen, t1 - t0, t3 - t2, iters)
 }
 
 fn main(args: Array[String]) {
@@ -55,72 +100,39 @@ fn main(args: Array[String]) {
     }
     let data = fs.read(args[1]) ! panic("Failed to read corpus file")
 
-    // Fast codecs: 10 iterations
-    bench_algo("lz4_block", data, 10,
-        fn(s) => lz4.compress_block(s),
-        fn(s) => lz4.decompress_block(s) !!)
+    bench_in("lz4", data, lz4.max_compressed_size(data.bytes), 20,
+        fn(s, dst) => lz4.compress_block_in(s, dst) !!,
+        fn(s, dst) => lz4.decompress_block_in(s, dst) !!)
 
-    // Zero-alloc lz4 block _in benchmark
-    let max_c = lz4.max_compressed_size(data.bytes)
-    let cbuf = ByteBuffer.new(max_c)
-    cbuf.resize(max_c)
-    let dbuf = ByteBuffer.new(data.bytes)
-    dbuf.resize(data.bytes)
-    let c0_len = lz4.compress_block_in(data, cbuf.view(0, max_c)) !!
-    let d0_len = lz4.decompress_block_in(cbuf.view(0, c0_len), dbuf.view(0, data.bytes)) !!
-    assert(d0_len == data.bytes)
-    let t0 = time.mono_ns()
-    let clen: uint = 0
-    each 0 .. 10 as _ {
-        clen = lz4.compress_block_in(data, cbuf.view(0, max_c)) !!
-    }
-    let t1 = time.mono_ns()
-    let t2 = time.mono_ns()
-    each 0 .. 10 as _ {
-        let dl = lz4.decompress_block_in(cbuf.view(0, clen), dbuf.view(0, data.bytes)) !!
-        assert(dl == data.bytes)
-    }
-    let t3 = time.mono_ns()
-    report("lz4_block_in", data.bytes, clen, t1 - t0, t3 - t2, 10)
+    bench_in("snappy", data, snappy.max_compressed_size(data.bytes), 20,
+        fn(s, dst) => snappy.compress_in(s, dst) !!,
+        fn(s, dst) => snappy.decompress_in(s, dst) !!)
 
-    bench_algo("lz4_frame", data, 10,
-        fn(s) => lz4.compress(s),
-        fn(s) => lz4.decompress(s) !!)
+    bench_in("lzo", data, lzo.max_compressed_size(data.bytes), 20,
+        fn(s, dst) => lzo.compress_in(s, dst) !!,
+        fn(s, dst) => lzo.decompress_in(s, dst) !!)
 
-    bench_algo("snappy_block", data, 10,
-        fn(s) => snappy.compress(s),
-        fn(s) => snappy.decompress(s) !!)
+    bench_into("lzw", data, 5,
+        fn(s, out) => lzw.compress_into(s, out, lzw.tiff_options()) !!,
+        fn(s, out) => lzw.decompress_into(s, out, lzw.tiff_options()) !!)
 
-    bench_algo("snappy_framed", data, 10,
-        fn(s) => snappy.compress_framed(s),
-        fn(s) => snappy.decompress_framed(s) !!)
+    bench_into("deflate64", data, 3,
+        fn(s, out) => deflate64.compress_into(s, out, 6) !!,
+        fn(s, out) => deflate64.decompress_into(s, out) !!)
 
-    bench_algo("lzo1x", data, 10,
-        fn(s) => lzo.compress(s),
-        fn(s) => lzo.decompress(s) !!)
+    bench_into("brotli", data, 5,
+        fn(s, out) => brotli.compress_into(s, out, brotli.Options { quality: 4 }) !!,
+        fn(s, out) => brotli.decompress_into(s, out) !!)
 
-    bench_algo("lzw_tiff", data, 5,
-        fn(s) => lzw.compress(s, lzw.tiff_options()) !!,
-        fn(s) => lzw.decompress(s, lzw.tiff_options()) !!)
+    bench_into("bzip2", data, 3,
+        fn(s, out) => bzip2.compress_into(s, out, 9) !!,
+        fn(s, out) => bzip2.decompress_into(s, out) !!)
 
-    bench_algo("deflate64_6", data, 3,
-        fn(s) => deflate64.compress(s, 6),
-        fn(s) => deflate64.decompress(s) !!)
+    bench_into("lzma", data, 2,
+        fn(s, out) => lzma.compress_into(s, out, lzma.Options { level: 3 }) !!,
+        fn(s, out) => lzma.decompress_into(s, out) !!)
 
-    bench_algo("brotli_4", data, 3,
-        fn(s) => brotli.compress(s, brotli.Options { quality: 4 }),
-        fn(s) => brotli.decompress(s) !!)
-
-    // Heavier archival codecs: 2 iterations on full corpus
-    bench_algo("bzip2_9", data, 2,
-        fn(s) => bzip2.compress(s, 9),
-        fn(s) => bzip2.decompress(s) !!)
-
-    bench_algo("lzma_3", data, 2,
-        fn(s) => lzma.compress(s, lzma.Options { level: 3 }) !!,
-        fn(s) => lzma.decompress(s) !!)
-
-    bench_algo("xz_3", data, 2,
-        fn(s) => xz.compress(s, xz.Options { level: 3 }) !!,
-        fn(s) => xz.decompress(s) !!)
+    bench_into("xz", data, 2,
+        fn(s, out) => xz.compress_into(s, out, xz.Options { level: 3 }) !!,
+        fn(s, out) => xz.decompress_into(s, out) !!)
 }
