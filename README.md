@@ -64,7 +64,7 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 
 ## Benchmarks
 
-In-memory round-trip on 2.0 MiB of Valk source + docs compiled with **Valk 0.12.3** (`valk build --release`, 100% safe Valk with zero `@unsafe` blocks and zero `unproven-bounds` warnings) on an AMD Ryzen 5 7600X vs. native C/C++ shared libraries and Go stdlib. Both `compresso` (`_in` / `_into`) and the reference libraries write into pre-allocated reusable buffers so output allocation is excluded from algorithm throughput. Reproduce with `python3 bench/bench.py`.
+2 MiB source/docs corpus, pre-allocated buffers, Valk 0.12.3 (`--release`) on Ryzen 5 7600X (`python3 bench/bench.py`).
 
 | Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
