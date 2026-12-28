@@ -64,17 +64,38 @@ let out = bzip2.decompress(bz) ! panic(E.to_string())
 
 ## Benchmarks
 
-| Algorithm | `compresso` Ratio | `compresso` Enc | `compresso` Dec | Reference | Ref Ratio | Ref Enc | Ref Dec |
-| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
-| `lz4` | 30.2% | 916 MB/s | 6,577 MB/s | `liblz4` (C) | 29.4% | 934 MB/s | 7,096 MB/s |
-| `snappy` | 31.6% | 853 MB/s | 1,730 MB/s | `libsnappy` (C++) | 31.5% | 878 MB/s | 2,018 MB/s |
-| `lzo` | **29.3%** | 761 MB/s | **1,867 MB/s** | `liblzo2` (C) | 32.7% | 859 MB/s | 940 MB/s |
-| `lzw` | 39.4% | **165 MB/s** | **261 MB/s** | Go `compress/lzw` | 39.4% | 138 MB/s | 219 MB/s |
-| `deflate64` | 17.9% | 112 MB/s | 1,211 MB/s | — | — | — | — |
-| `brotli` | 4.6% | **1,741 MB/s** | **3,292 MB/s** | `libbrotli` (C, q=4) | 3.5% | 533 MB/s | 3,019 MB/s |
-| `bzip2` | 7.7% | **27.4 MB/s** | **119.4 MB/s** | `libbz2` (C, -9) | 7.6% | 22.5 MB/s | 93.4 MB/s |
-| `lzma` | 3.6% | **434 MB/s** | 1,049 MB/s | `liblzma` (C, -3) | 3.1% | 108 MB/s | 1,332 MB/s |
-| `xz` | 3.6% | **423 MB/s** | 1,008 MB/s | `liblzma/xz` (C, -3) | 3.1% | 100 MB/s | 1,331 MB/s |
+| Algorithm | Implementation | Ratio | Encode | Decode |
+| :--- | :--- | :---: | :---: | :---: |
+| **LZ4** | **compresso (Valk)** | 30.2% | 907 MB/s | 6,598 MB/s |
+| | `liblz4` (C) | 29.4% | 925 MB/s | 6,911 MB/s |
+| | `lz4_flex` (Rust) | 30.2% | 905 MB/s | 7,246 MB/s |
+| | `pierrec/lz4` (Go) | 28.2% | **926 MB/s** | **7,837 MB/s** |
+| **Snappy** | **compresso (Valk)** | 31.6% | 851 MB/s | 1,752 MB/s |
+| | `libsnappy` (C++) | 31.4% | 877 MB/s | 2,030 MB/s |
+| | `snap` (Rust) | 31.6% | 906 MB/s | **2,407 MB/s** |
+| | `golang/snappy` (Go) | 31.6% | **942 MB/s** | 1,841 MB/s |
+| **LZO** | **compresso (Valk)** | **29.3%** | 756 MB/s | **1,864 MB/s** |
+| | `liblzo2` (C) | 32.7% | **856 MB/s** | 943 MB/s |
+| **LZW** | **compresso (Valk)** | 39.5% | **165 MB/s** | 260 MB/s |
+| | `weezl` (Rust) | 39.5% | 101 MB/s | **539 MB/s** |
+| | `compress/lzw` (Go) | 39.5% | 138 MB/s | 218 MB/s |
+| **Deflate64** | **compresso (Valk)** | 17.9% | 111 MB/s | 1,204 MB/s |
+| **Brotli** | **compresso (Valk)** | 4.7% | **1,598 MB/s** | 3,251 MB/s |
+| | `libbrotli` (C) | 3.5% | 503 MB/s | 3,081 MB/s |
+| | `brotli` (Rust) | 3.6% | 414 MB/s | **4,227 MB/s** |
+| | `andybalholm/brotli` (Go) | 3.5% | 288 MB/s | 1,144 MB/s |
+| **bzip2** | **compresso (Valk)** | 7.6% | **27.5 MB/s** | **110.5 MB/s** |
+| | `libbz2` (C) | 7.6% | 22.5 MB/s | 93.8 MB/s |
+| | `bzip2-rs` (Rust) | 7.6% | — | 102.2 MB/s |
+| | `compress/bzip2` (Go) | 7.6% | — | 83.0 MB/s |
+| **LZMA** | **compresso (Valk)** | 3.6% | **425 MB/s** | 1,054 MB/s |
+| | `liblzma` (C) | 3.1% | 100 MB/s | **1,306 MB/s** |
+| | `lzma-rust2` (Rust) | 3.1% | 101 MB/s | 1,011 MB/s |
+| | `ulikunitz/xz` (Go) | 5.9% | 61 MB/s | 249 MB/s |
+| **XZ** | **compresso (Valk)** | 3.6% | **417 MB/s** | 1,015 MB/s |
+| | `liblzma` (C) | 3.1% | 103 MB/s | **1,337 MB/s** |
+| | `lzma-rust2` (Rust) | 3.1% | 76 MB/s | 392 MB/s |
+| | `ulikunitz/xz` (Go) | 5.9% | 58 MB/s | 226 MB/s |
 
 ## Development
 
