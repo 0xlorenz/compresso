@@ -6,6 +6,37 @@ use valk.mem
 value SNAPPY_BLOCK_SIZE (65536)
 value SNAPPY_MAX_HASH_SIZE (16384)
 
+// Compact 512-byte LUT for Copy-1/2/4 tags:
+//   bits  0..7 : match_len (1..64)
+//   bits  8..10: high offset bits already positioned at << 8 (0x000..0x700)
+//   bits 11..13: extra offset bytes to consume (1, 2, or 4)
+fn build_snappy_tag_lut() [u16 x 256] {
+    let t: [u16 x 256] = { 0... }
+    each 0 .. 256 as i {
+        let kind = i & 0x03
+        if kind == 1 {
+            let mlen = ((i >> 2) & 0x07) + 4
+            let ohi = (i >> 5) & 0x07
+            t[i] = (mlen | (ohi << 8) | (1 << 11)).to(u16)
+        } else if kind == 2 {
+            let mlen = (i >> 2) + 1
+            t[i] = (mlen | (2 << 11)).to(u16)
+        } else if kind == 3 {
+            let mlen = (i >> 2) + 1
+            t[i] = (mlen | (4 << 11)).to(u16)
+        }
+    }
+    return t
+}
+
+shared SNAPPY_TAG_LUT: [u16 x 256] (build_snappy_tag_lut())
+shared SNAPPY_WORD_MASK: [u32 x 8] ({ 0, 0xff, 0xffff, 0xffffff, 0xffffffff, 0, 0, 0 })
+
+fn read_u64_fast(data: local &[u8], off: uint) u64 $inline {
+    let w = $bitcast[u32x2]($load[u8x8](data, off))
+    return $extract(w, 0).to(u64) | ($extract(w, 1).to(u64) << 32)
+}
+
 fn read_u32_fast(data: local &[u8], off: uint) u32 $inline {
     return $extract($bitcast[u32x2]($load[u8x8](data, off)), 0)
 }
@@ -22,17 +53,10 @@ fn snappy_match_len(src: local &[u8], a: uint, b: uint, len: uint) uint $inline 
     let max_len = len - b
     if $unlikely(max_len < 4) : return max_len
     let m: uint = 4
-    while m + 16 <= max_len {
-        let eq = $mask_bits($eq($load[u8x16](src, a + m), $load[u8x16](src, b + m)))
-        if eq != 0xffff {
-            return m + (eq ^ 0xffff).trailing_zeros()
-        }
-        m += 16
-    }
     while m + 8 <= max_len {
-        let eq = $mask_bits($eq($load[u8x8](src, a + m), $load[u8x8](src, b + m)))
-        if eq != 0xff {
-            return m + (eq ^ 0xff).trailing_zeros()
+        let diff = read_u64_fast(src, a + m) ^ read_u64_fast(src, b + m)
+        if diff != 0 {
+            return m + (diff.trailing_zeros() >> 3).to(uint)
         }
         m += 8
     }
@@ -219,8 +243,134 @@ fn emit_copy_in(dst: local mut &[u8], op: uint, offset: uint, len: uint) uint !E
     return p
 }
 
+fn snappy_hash14(v: u32) uint $inline {
+    return ((v * 0x1e35a7bd) >> 18).to(uint) & 0x3fff
+}
+
+// Fast 14-bit constant-shift fragment encoder for full 16..64 KiB fragments.
+// Keeping shift=18 as a compile-time constant avoids x86 variable-shift CL register clobbering
+// and eliminates next_v stack spills inside the hot hash-probe loop.
+fn compress_fragment_14_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uint !Error {
+    let len = src.length
+    let op = op_in
+    if $unlikely(len < 32) : return emit_literal_in(src, 0, len, dst, op) !>
+
+    let table: [u16 x 16384] = { 0... }
+    let ip_limit = len - 15
+    let dst_len = dst.length
+    if $unlikely(dst_len < 40) : return emit_literal_in(src, 0, len, dst, op) !>
+    let dst_fast_limit = dst_len - 40
+    let src_fast_limit = len - 32
+    let next_emit: uint = 0
+    let ip: uint = 1
+
+    let next_v = read_u32_fast(src, 1)
+    let next_hash = snappy_hash14(next_v)
+
+    while ip <= ip_limit {
+        let skip: uint = 32
+        let candidate: uint = 0
+        let found = false
+
+        let next_ip = ip
+        while next_ip <= ip_limit {
+            let h = next_hash & 0x3fff
+            let cur_v = next_v
+            let step = skip >> 5
+            skip += step
+            ip = next_ip
+            next_ip = ip + step
+            if $unlikely(next_ip > ip_limit) {
+                let prev = table[h].to(uint)
+                table[h] = ip.to(u16)
+                if prev < ip && read_u32_fast(src, prev) == cur_v {
+                    candidate = prev
+                    found = true
+                }
+                break
+            }
+            next_v = read_u32_fast(src, next_ip)
+            next_hash = snappy_hash14(next_v)
+            let prev = table[h].to(uint)
+            table[h] = ip.to(u16)
+            if $likely(prev < ip) && read_u32_fast(src, prev) == cur_v {
+                candidate = prev
+                found = true
+                break
+            }
+        }
+
+        if !found : break
+
+        let lit_len = ip - next_emit
+        if lit_len > 0 {
+            if $likely(lit_len <= 16 && op <= dst_fast_limit && next_emit <= src_fast_limit) {
+                dst[op] = ((lit_len - 1) << 2).to(u8)
+                $store(dst, op + 1, $load[u8x16](src, next_emit))
+                op += 1 + lit_len
+            } else if $likely(lit_len <= 32 && op <= dst_fast_limit && next_emit <= src_fast_limit) {
+                dst[op] = ((lit_len - 1) << 2).to(u8)
+                $store(dst, op + 1, $load[u8x16](src, next_emit))
+                $store(dst, op + 17, $load[u8x16](src, next_emit + 16))
+                op += 1 + lit_len
+            } else {
+                op = emit_literal_in(src, next_emit, lit_len, dst, op) !>
+            }
+        }
+
+        while true {
+            let matched = snappy_match_len(src, candidate, ip, len)
+            let offset = ip - candidate
+            if $likely(matched <= 64 && op <= dst_fast_limit) {
+                if $likely(matched <= 11 && offset < 2048) {
+                    dst[op] = (1 | ((matched - 4) << 2) | ((offset >> 8) << 5)).to(u8)
+                    dst[op + 1] = (offset & 0xff).to(u8)
+                    op += 2
+                } else {
+                    dst[op] = (2 | ((matched - 1) << 2)).to(u8)
+                    dst[op + 1] = (offset & 0xff).to(u8)
+                    dst[op + 2] = ((offset >> 8) & 0xff).to(u8)
+                    op += 3
+                }
+            } else {
+                op = emit_copy_in(dst, op, offset, matched) !>
+            }
+            ip += matched
+            next_emit = ip
+
+            if $unlikely(ip < 1 || ip >= ip_limit) : break
+
+            let v64 = read_u64_fast(src, ip - 1)
+            table[snappy_hash14(v64.to(u32))] = (ip - 1).to(u16)
+
+            let cur_v = (v64 >> 8).to(u32)
+            let cur_h = snappy_hash14(cur_v)
+            let prev = table[cur_h].to(uint)
+            table[cur_h] = ip.to(u16)
+            if prev < ip && read_u32_fast(src, prev) == cur_v {
+                candidate = prev
+                continue
+            }
+            ip += 1
+            if ip <= ip_limit {
+                next_v = (v64 >> 16).to(u32)
+                next_hash = snappy_hash14(next_v)
+            }
+            break
+        }
+    }
+
+    if next_emit < len {
+        op = emit_literal_in(src, next_emit, len - next_emit, dst, op) !>
+    }
+    return op
+}
+
 fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uint !Error {
     let len = src.length
+    if len >= SNAPPY_MAX_HASH_SIZE {
+        return compress_fragment_14_in(src, dst, op_in) !>
+    }
     let op = op_in
     if len < 15 {
         return emit_literal_in(src, 0, len, dst, op) !>
@@ -237,49 +387,87 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
 
     let table: [u16 x 16384] = { 0... }
     let ip_limit = len - 15
+    let dst_fast_limit = dst.length >= 24 ? dst.length - 24 : 0
+    let src_fast_limit = len >= 16 ? len - 16 : 0
     let next_emit: uint = 0
     let ip: uint = 1
+
+    let next_v = read_u32_fast(src, 1)
+    let next_hash = ((next_v * 0x1e35a7bd) >> shift).to(uint) & 0x3fff
 
     while ip <= ip_limit {
         let skip: uint = 32
         let candidate: uint = 0
         let found = false
 
-        while ip <= ip_limit {
-            let v = read_u32_fast(src, ip)
-            let h = ((v * 0x1e35a7bd) >> shift).to(uint)
+        let next_ip = ip
+        while next_ip <= ip_limit {
+            let h = next_hash & 0x3fff
+            let cur_v = next_v
+            let step = skip >> 5
+            skip += step
+            ip = next_ip
+            next_ip = ip + step
+            if $unlikely(next_ip > ip_limit) {
+                let prev = table[h].to(uint)
+                table[h] = ip.to(u16)
+                if prev < ip && read_u32_fast(src, prev) == cur_v {
+                    candidate = prev
+                    found = true
+                }
+                break
+            }
+            next_v = read_u32_fast(src, next_ip)
+            next_hash = ((next_v * 0x1e35a7bd) >> shift).to(uint) & 0x3fff
             let prev = table[h].to(uint)
             table[h] = ip.to(u16)
-            if prev < ip && read_u32_fast(src, prev) == v {
+            if $likely(prev < ip) && read_u32_fast(src, prev) == cur_v {
                 candidate = prev
                 found = true
                 break
             }
-            let step = skip >> 5
-            skip += 1
-            ip += step
         }
 
         if !found : break
 
-        if ip > next_emit {
-            op = emit_literal_in(src, next_emit, ip - next_emit, dst, op) !>
+        let lit_len = ip - next_emit
+        if lit_len > 0 {
+            if $likely(lit_len <= 16 && op <= dst_fast_limit && next_emit <= src_fast_limit) {
+                dst[op] = ((lit_len - 1) << 2).to(u8)
+                $store(dst, op + 1, $load[u8x16](src, next_emit))
+                op += 1 + lit_len
+            } else {
+                op = emit_literal_in(src, next_emit, lit_len, dst, op) !>
+            }
         }
 
         while true {
             let matched = snappy_match_len(src, candidate, ip, len)
             let offset = ip - candidate
-            op = emit_copy_in(dst, op, offset, matched) !>
+            if $likely(matched <= 64 && op <= dst_fast_limit) {
+                if $likely(matched <= 11 && offset < 2048) {
+                    dst[op] = (1 | ((matched - 4) << 2) | ((offset >> 8) << 5)).to(u8)
+                    dst[op + 1] = (offset & 0xff).to(u8)
+                    op += 2
+                } else {
+                    dst[op] = (2 | ((matched - 1) << 2)).to(u8)
+                    dst[op + 1] = (offset & 0xff).to(u8)
+                    dst[op + 2] = ((offset >> 8) & 0xff).to(u8)
+                    op += 3
+                }
+            } else {
+                op = emit_copy_in(dst, op, offset, matched) !>
+            }
             ip += matched
             next_emit = ip
 
-            if ip < 1 || ip >= ip_limit : break
+            if $unlikely(ip < 1 || ip >= ip_limit) : break
 
             let prev_v = read_u32_fast(src, ip - 1)
-            table[((prev_v * 0x1e35a7bd) >> shift).to(uint)] = (ip - 1).to(u16)
+            table[((prev_v * 0x1e35a7bd) >> shift).to(uint) & 0x3fff] = (ip - 1).to(u16)
 
             let cur_v = read_u32_fast(src, ip)
-            let cur_h = ((cur_v * 0x1e35a7bd) >> shift).to(uint)
+            let cur_h = ((cur_v * 0x1e35a7bd) >> shift).to(uint) & 0x3fff
             let prev = table[cur_h].to(uint)
             table[cur_h] = ip.to(u16)
             if prev < ip && read_u32_fast(src, prev) == cur_v {
@@ -287,6 +475,10 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
                 continue
             }
             ip += 1
+            if ip <= ip_limit {
+                next_v = read_u32_fast(src, ip)
+                next_hash = ((next_v * 0x1e35a7bd) >> shift).to(uint) & 0x3fff
+            }
             break
         }
     }
@@ -324,20 +516,27 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
     let op: uint = 0
     let len = data.length
 
-    // Single-guard fastloop: ip + 24 <= len and op + 64 <= expected_len guaranteed
-    if len >= 24 && expected_len >= 64 {
-        let fast_iend = len - 24
+    // Single-guard fastloop: ip + 33 <= len and op + 64 <= expected_len guaranteed
+    if len >= 33 && expected_len >= 64 {
+        let fast_iend = len - 33
         let fast_oend = expected_len - 64
         while ip <= fast_iend && op <= fast_oend {
             let tag = data[ip].to(uint)
             ip += 1
-            let kind = tag & 0x03
 
-            if kind == 0 {
+            if (tag & 0x03) == 0 {
                 let len_bits = tag >> 2
                 if $likely(len_bits < 16) {
                     let lit_len = len_bits + 1
                     $store(dst, op, $load[u8x16](data, ip))
+                    ip += lit_len
+                    op += lit_len
+                    continue
+                }
+                if $likely(len_bits < 32) {
+                    let lit_len = len_bits + 1
+                    $store(dst, op, $load[u8x16](data, ip))
+                    $store(dst, op + 16, $load[u8x16](data, ip + 16))
                     ip += lit_len
                     op += lit_len
                     continue
@@ -347,11 +546,7 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
                     lit_len = len_bits + 1
                 } else {
                     let extra = len_bits - 59
-                    if $unlikely(extra > len - ip) : throw .truncated
-                    let n: uint = 0
-                    each 0 .. extra as j {
-                        n = n | (data[ip + j].to(uint) << (j * 8))
-                    }
+                    let n = (read_u32_fast(data, ip) & SNAPPY_WORD_MASK[extra & 0x07]).to(uint)
                     ip += extra
                     if $unlikely(n == uint.$max) : throw .invalid_input
                     lit_len = n + 1
@@ -361,52 +556,47 @@ fn compress_fragment_in(src: local &[u8], dst: local mut &[u8], op_in: uint) uin
                 copy_lit_fast(data, ip, dst, op, lit_len)
                 ip += lit_len
                 op += lit_len
-            } else if kind == 1 {
-                // Copy-1: match_len is always 4..11, guaranteed <= 16 and op + 16 <= expected_len!
-                let match_len = ((tag >> 2) & 0x07) + 4
-                let offset = ((tag & 0xe0) << 3) | data[ip].to(uint)
-                ip += 1
+            } else {
+                // Compact 512-byte LUT branchless decode across Copy-1, Copy-2, and Copy-4
+                let entry = SNAPPY_TAG_LUT[tag].to(uint)
+                let match_len = entry & 0xff
+                let offset_hi = entry & 0x0700
+                let extra = entry >> 11
+                let raw = read_u32_fast(data, ip)
+                let offset = offset_hi | (raw & SNAPPY_WORD_MASK[extra & 0x07]).to(uint)
+                ip += extra
                 if $unlikely(offset == 0 || offset > op) : throw .invalid_input
                 let mstart = op - offset
-                if $likely(offset >= 16) {
-                    $store(dst, op, $load[u8x16](dst, mstart))
-                } else if offset >= 8 {
+                // One fast branch covers all offsets >= 8 and match lengths <= 16 (~90%+ of copies)
+                if $likely(offset >= 8 && match_len <= 16) {
                     $store(dst, op, $load[u8x8](dst, mstart))
                     $store(dst, op + 8, $load[u8x8](dst, mstart + 8))
-                } else if offset == 1 {
-                    $store(dst, op, $splat[u8x16](dst[mstart]))
-                } else {
-                    each 0 .. match_len as i { dst[op + i] = dst[mstart + i] }
+                    op += match_len
+                    continue
                 }
-                op += match_len
-            } else if kind == 2 {
-                // Copy-2: match_len is 1..64, op + 64 <= expected_len guaranteed!
-                let match_len = (tag >> 2) + 1
-                let offset = data[ip].to(uint) | (data[ip + 1].to(uint) << 8)
-                ip += 2
-                if $unlikely(offset == 0 || offset > op) : throw .invalid_input
-                let mstart = op - offset
                 if $likely(offset >= 16) {
-                    if $likely(match_len <= 16) {
-                        $store(dst, op, $load[u8x16](dst, mstart))
-                    } else if $likely(match_len <= 32) {
-                        $store(dst, op, $load[u8x16](dst, mstart))
-                        $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
-                    } else {
-                        $store(dst, op, $load[u8x16](dst, mstart))
-                        $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
+                    $store(dst, op, $load[u8x16](dst, mstart))
+                    $store(dst, op + 16, $load[u8x16](dst, mstart + 16))
+                    if $unlikely(match_len > 32) {
                         $store(dst, op + 32, $load[u8x16](dst, mstart + 32))
                         $store(dst, op + 48, $load[u8x16](dst, mstart + 48))
                     }
-                } else {
-                    copy_match_fast(dst, op, offset, match_len)
+                    op += match_len
+                    continue
                 }
-                op += match_len
-            } else {
-                let match_len = (tag >> 2) + 1
-                let offset = read_u32_fast(data, ip).to(uint)
-                ip += 4
-                if $unlikely(offset == 0 || offset > op) : throw .invalid_input
+                if offset == 1 {
+                    let v = $splat[u8x16](dst[mstart])
+                    $store(dst, op, v)
+                    if $unlikely(match_len > 16) {
+                        $store(dst, op + 16, v)
+                        if $unlikely(match_len > 32) {
+                            $store(dst, op + 32, v)
+                            $store(dst, op + 48, v)
+                        }
+                    }
+                    op += match_len
+                    continue
+                }
                 copy_match_fast(dst, op, offset, match_len)
                 op += match_len
             }
