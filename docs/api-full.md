@@ -805,7 +805,7 @@ Bit-packing order (default `lsb` for GIF).
 + fn compress_in(data: local &[u8], dst: local mut &[u8]) uint !Error
 // Compresses `data` into the raw Snappy block format written to `out` and returns bytes written.
 + fn compress_into(data: local &[u8], out: Writer) uint !io:IoError
-// Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
+// Computes the CRC-32C (Castagnoli) checksum of `data` using PCLMULQDQ when available, falling back to slicing-by-8 tables.
 + fn crc32c(data: local &[u8], crc: u32 (0)) u32
 // Decompresses a raw Snappy block.
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error
@@ -850,7 +850,8 @@ Compresses `data` into the raw Snappy block format written to `out` and returns 
 
 ### crc32c
 
-Computes the CRC-32C (Castagnoli) checksum of `data` using slicing-by-8 tables.
+Computes the CRC-32C (Castagnoli) checksum of `data` using PCLMULQDQ when available,
+falling back to slicing-by-8 tables.
 
 Pass the previous result as `crc` to compute a running checksum across chunks.
 
@@ -996,7 +997,7 @@ Integrity check type stored in an `.xz` stream.
 + fn compress(data: local &[u8], options: ?Options (null)) String !Error
 // Compresses `data` into the `.xz` format written to `out` and returns bytes written.
 + fn compress_into(data: local &[u8], out: Writer, options: ?Options (null)) uint !Error
-// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
+// Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using PCLMULQDQ when available, falling back to slicing-by-8 tables.
 + fn crc64(data: local &[u8], crc: u64 (0)) u64
 // Decompresses an `.xz` stream (including concatenated streams, Delta/BCJ filters, and CRC32/CRC64/SHA-256 checks).
 + fn decompress(data: local &[u8], max_size: uint (0)) String !Error
@@ -1014,7 +1015,8 @@ Compresses `data` into the `.xz` format written to `out` and returns bytes writt
 
 ### crc64
 
-Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using slicing-by-8.
+Computes the CRC-64 ECMA-182 checksum of `data` (used by `.xz` streams) using PCLMULQDQ
+when available, falling back to slicing-by-8 tables.
 
 Pass the previous result as `crc` to compute a running checksum across chunks.
 

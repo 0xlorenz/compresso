@@ -6,7 +6,7 @@ Compression algorithms beyond `valk.compress` in 100% safe, pure Valk — one de
 
 ## Install
 
-Requires Valk 0.12.2 or newer.
+Requires Valk 0.12.3 or newer.
 
 ```sh
 vman install github.com/0xlorenz/compresso

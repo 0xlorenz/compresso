@@ -1,9 +1,9 @@
 {
     "name": "compresso",
-    "use": "0.12.2",
+    "use": "0.12.3",
     "require": {
         "valk": {
-            "min": "0.12.2"
+            "min": "0.12.3"
         }
     }
 }
